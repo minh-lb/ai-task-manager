@@ -284,5 +284,6 @@ pub mod readonly_git;
 pub mod process_identity;
 
 pub mod job_runtime;
+pub mod step_runtime;
 
 pub mod chat;

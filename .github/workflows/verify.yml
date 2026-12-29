@@ -94,6 +94,7 @@ jobs:
           cargo test --locked -p atm-infrastructure --test scheduler bridge_production_exact_broker_policy_and_revocation -- --nocapture
           cargo test --locked -p atm-infrastructure --test scheduler goal_bridge_production_requires_live_readonly_job -- --nocapture
           cargo test --locked -p atm-infrastructure --test scheduler chat_bridge_production_live_read_only_job -- --nocapture
+          cargo test --locked -p atm-infrastructure --test scheduler supervised_agent_inert_process_has_no_model_success_and_preserves_identity -- --nocapture
           python3 runtime/pi/test_launcher.py --bridge
           python3 runtime/pi/test_launcher.py --bridge-unavailable
       - name: Build Next static export and serve via Rust

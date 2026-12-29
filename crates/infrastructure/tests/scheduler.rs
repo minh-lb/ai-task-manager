@@ -2587,3 +2587,148 @@ async fn workflow_required_failure_never_starts_verify_and_stale_claim_denied() 
         .unwrap();
     assert!(f.db.advance_workflow(&c.id, &c.claim_token).await.is_err());
 }
+
+#[tokio::test]
+async fn supervised_agent_step_without_runtime_fails_closed_and_no_false_pass() {
+    use atm_infrastructure::{step_runtime::AgentStepResult, workflow::StepAdvance};
+    let f = Fixture::new().await;
+    f.task(
+        "agent-runtime",
+        &f.project,
+        vec![f.repos[0].clone()],
+        Priority::Normal,
+        StartMode::Auto,
+    )
+    .await;
+    let c = f.db.claim_next(chrono::Utc::now()).await.unwrap().unwrap();
+    assert_eq!(
+        f.db.provision_claim(&c.id, &c.claim_token).await.unwrap(),
+        atm_infrastructure::workspace::ProvisionOutcome::Ready
+    );
+    f.db.initialize_workflow(&c.id, &c.claim_token)
+        .await
+        .unwrap();
+    let StepAdvance::Started(step) = f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap()
+    else {
+        panic!("agent expected")
+    };
+    assert!(sqlx::query("UPDATE step_runs SET runtime_kind='pi',session_id=?,launch_intent=1,stopped_confirmed=0 WHERE id=?").bind(atm_domain::Id::new().to_string()).bind(&step.id).execute(f.db.pool()).await.is_err());
+    assert!(
+        f.db.run_agent_step(&c.id, "foreign", &step.id)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        f.db.run_agent_step(&c.id, &c.claim_token, &step.id)
+            .await
+            .unwrap(),
+        AgentStepResult::Failed
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM step_runs WHERE status='FAILED' AND runtime_kind='pi' AND launch_intent=0 AND stopped_confirmed=1 AND failure_reason='AGENT_RUNTIME_UNAVAILABLE'").await, 1);
+    assert!(
+        f.db.run_agent_step(&c.id, &c.claim_token, &step.id)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE step_runs SET status='PASSED' WHERE id=?")
+            .bind(&step.id)
+            .execute(f.db.pool())
+            .await
+            .is_err()
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 1);
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM step_runs WHERE kind='verify_goal' AND status='PENDING'"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn supervised_agent_inert_process_has_no_model_success_and_preserves_identity() {
+    use atm_application::settings::CredentialInput;
+    use atm_infrastructure::{step_runtime::AgentStepResult, workflow::StepAdvance};
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new().await;
+    let runtime = f.temp.path().join("step-test-runtime");
+    let pkg = runtime.join("node_modules/@earendil-works/pi-coding-agent");
+    std::fs::create_dir_all(pkg.join("dist/bundle")).unwrap();
+    std::fs::write(pkg.join("package.json"),r#"{"name":"@earendil-works/pi-coding-agent","version":"1.12.0","bin":{"pi":"dist/bundle/cli.js"}}"#).unwrap();
+    std::fs::write(pkg.join("dist/bundle/cli.js"), "// inert fixture").unwrap();
+    std::fs::write(runtime.join("bridge.ts"), "// inert fixture").unwrap();
+    let node = runtime.join("node");
+    std::fs::write(&node, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then printf 'v24.24.0\\n'; else IFS= read -r line; exit 42; fi\n").unwrap();
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+    f.db.configure_pi_runtime(&node, &runtime).await.unwrap();
+    let provider: (String, i64) = sqlx::query_as("SELECT id,revision FROM providers LIMIT 1")
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    f.db.set_provider_credential(
+        &provider.0,
+        CredentialInput {
+            revision: provider.1,
+            credential: "fixture-step-not-real-key".into(),
+        },
+    )
+    .await
+    .unwrap();
+    f.task(
+        "inert-agent",
+        &f.project,
+        vec![f.repos[0].clone()],
+        Priority::Normal,
+        StartMode::Auto,
+    )
+    .await;
+    let c = f.db.claim_next(chrono::Utc::now()).await.unwrap().unwrap();
+    assert_eq!(
+        f.db.provision_claim(&c.id, &c.claim_token).await.unwrap(),
+        atm_infrastructure::workspace::ProvisionOutcome::Ready
+    );
+    f.db.initialize_workflow(&c.id, &c.claim_token)
+        .await
+        .unwrap();
+    let StepAdvance::Started(step) = f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap()
+    else {
+        panic!("agent expected")
+    };
+    let (a, b) = tokio::join!(
+        f.db.run_agent_step(&c.id, &c.claim_token, &step.id),
+        f.db.run_agent_step(&c.id, &c.claim_token, &step.id)
+    );
+    assert!(
+        matches!(
+            (&a, &b),
+            (Ok(AgentStepResult::Failed), Err(_)) | (Err(_), Ok(AgentStepResult::Failed))
+        ),
+        "{a:?} {b:?}"
+    );
+    let row: (i64,i64,Option<String>,String) = sqlx::query_as("SELECT launch_intent,stopped_confirmed,runtime_identity_json,failure_reason FROM step_runs WHERE id=?").bind(&step.id).fetch_one(f.db.pool()).await.unwrap();
+    assert_eq!(row.1, 1);
+    if std::env::var("ATM_TEST_PI_SOCKET").as_deref() == Ok("1") {
+        assert_eq!(row.0, 1, "{row:?}");
+        let identity: atm_infrastructure::process_identity::RuntimeIdentity =
+            serde_json::from_str(row.2.as_ref().expect("actual spawned identity")).unwrap();
+        assert_eq!(
+            identity.observe_stop(),
+            atm_infrastructure::process_identity::StopObservation::Stopped
+        );
+    } else if row.0 == 0 {
+        assert_eq!(row.3, "AGENT_BRIDGE_UNAVAILABLE");
+    }
+    assert!(!row.3.contains("fixture-step-not-real-key"));
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 1);
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM step_runs WHERE status='PASSED'"
+        )
+        .await,
+        0
+    );
+}

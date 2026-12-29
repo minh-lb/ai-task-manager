@@ -64,8 +64,69 @@ impl RunResult {
         }
     }
 }
+#[derive(Clone, Copy)]
+pub(crate) enum PromptAuthority<'a> {
+    ReadOnlyJob(&'a str),
+    ExecutionStep {
+        execution: &'a str,
+        claim: &'a str,
+        step: &'a str,
+        session: &'a str,
+    },
+}
+impl PromptAuthority<'_> {
+    fn session_id(&self) -> &str {
+        match self {
+            Self::ReadOnlyJob(id) => id,
+            Self::ExecutionStep { session, .. } => session,
+        }
+    }
+    async fn active(&self, db: &Database) -> bool {
+        match *self {
+            Self::ReadOnlyJob(id) => db.pi_job_active(id).await,
+            Self::ExecutionStep {
+                execution,
+                claim,
+                step,
+                session,
+            } => db.pi_step_active(execution, claim, step, session).await,
+        }
+    }
+    async fn begin(&self, db: &Database) -> Result<()> {
+        match *self {
+            Self::ReadOnlyJob(id) => db.begin_pi_job_launch(id).await,
+            Self::ExecutionStep {
+                execution,
+                claim,
+                step,
+                session,
+            } => {
+                db.begin_pi_step_launch(execution, claim, step, session)
+                    .await
+            }
+        }
+    }
+    async fn identity(
+        &self,
+        db: &Database,
+        identity: &crate::process_identity::RuntimeIdentity,
+    ) -> Result<()> {
+        match *self {
+            Self::ReadOnlyJob(id) => db.persist_pi_job_identity(id, identity).await,
+            Self::ExecutionStep {
+                execution,
+                claim,
+                step,
+                session,
+            } => {
+                db.persist_pi_step_identity(execution, claim, step, session, identity)
+                    .await
+            }
+        }
+    }
+}
 pub(crate) struct PromptRun<'a> {
-    pub(crate) jid: &'a str,
+    pub(crate) authority: PromptAuthority<'a>,
     pub(crate) provider: &'a MaterialProvider,
     pub(crate) revision: i64,
     pub(crate) bundle: &'a RuntimeBundle,
@@ -141,16 +202,16 @@ impl Database {
             .bind(id).fetch_one(self.pool()).await.is_ok_and(|v|v==1)
     }
     pub(crate) async fn run_pi_prompt(&self, r: PromptRun<'_>) -> RunResult {
-        if !self.pi_job_active(r.jid).await {
+        if !r.authority.active(self).await {
             return RunResult::before_launch("PROPOSAL_CANCELLED");
         }
         if remaining(r.deadline).is_err() {
             return RunResult::before_launch("PROPOSAL_TIMEOUT");
         }
-        let Ok(dir) = PrivateSession::create(&self.data_root, r.jid) else {
+        let Ok(dir) = PrivateSession::create(&self.data_root, r.authority.session_id()) else {
             return RunResult::before_launch("PROPOSAL_RUNTIME_FAILED");
         };
-        if self.begin_pi_job_launch(r.jid).await.is_err() {
+        if r.authority.begin(self).await.is_err() {
             return RunResult::before_launch("PROPOSAL_LAUNCH_REJECTED");
         }
         let mut session = match self
@@ -182,10 +243,11 @@ impl Database {
     }
     async fn drive_pi_goal(&self, session: &mut PiSession, r: &PromptRun<'_>) -> Outcome {
         let identity = session.runtime_identity().map_err(rpc_error)?;
-        self.persist_pi_job_identity(r.jid, &identity)
+        r.authority
+            .identity(self, &identity)
             .await
             .map_err(|_| "PROPOSAL_IDENTITY_UNAVAILABLE")?;
-        if !self.pi_job_active(r.jid).await {
+        if !r.authority.active(self).await {
             return Err("PROPOSAL_CANCELLED");
         }
         session
@@ -196,16 +258,40 @@ impl Database {
             )
             .await
             .map_err(rpc_error)?;
-        if !self.pi_job_active(r.jid).await {
+        if !r.authority.active(self).await {
             return Err("PROPOSAL_CANCELLED");
         }
         let timeout = remaining(r.deadline)?;
         let (tx, rx) = watch::channel(false);
         let db = self.clone();
-        let id = r.jid.to_owned();
+        let job = match r.authority {
+            PromptAuthority::ReadOnlyJob(id) => Some(id.to_owned()),
+            _ => None,
+        };
+        let step = match r.authority {
+            PromptAuthority::ExecutionStep {
+                execution,
+                claim,
+                step,
+                session,
+            } => Some((
+                execution.to_owned(),
+                claim.to_owned(),
+                step.to_owned(),
+                session.to_owned(),
+            )),
+            _ => None,
+        };
         let monitor = tokio::spawn(async move {
             loop {
-                if !db.pi_job_active(&id).await {
+                let active = match (&job, &step) {
+                    (Some(id), None) => db.pi_job_active(id).await,
+                    (None, Some((execution, claim, step, session))) => {
+                        db.pi_step_active(execution, claim, step, session).await
+                    }
+                    _ => false,
+                };
+                if !active {
                     tx.send_replace(true);
                     return;
                 }
@@ -293,7 +379,7 @@ impl Database {
                 }
             }
             self.run_pi_prompt(PromptRun {
-                jid,
+                authority: PromptAuthority::ReadOnlyJob(jid),
                 provider: &provider,
                 revision,
                 bundle,
