@@ -1,0 +1,5 @@
+node_modules/
+target/
+web/.next/
+web/out/
+__pycache__/
