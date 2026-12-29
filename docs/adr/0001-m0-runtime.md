@@ -38,4 +38,4 @@ python3 smoke_static.py
 python3 smoke_sandbox.py
 ```
 
-No real provider or operator's working repositories are contacted. See the historical M0 workflow runs for exact runners and pass/fail. M2b integrates the same M0 checks into the Verify code native matrix; the Linux Docker and macOS runtime scope are unchanged. The first milestone permits M1–M3 development with a fake adapter; real write access remains disabled until M4 broker, M5 actual provider smoke, and platform-specific verification gates. A failing security check blocks that platform; no fallback host shell.
+No real provider or operator's working repositories are contacted. See the historical M0 workflow runs for exact runners and pass/fail. M2a integrates the same M0 checks into the Verify code native matrix; the Linux Docker and macOS runtime scope are unchanged. The first milestone permits M1–M3 development with a fake adapter; real write access remains disabled until M4 broker, M5 actual provider smoke, and platform-specific verification gates. A failing security check blocks that platform; no fallback host shell.
