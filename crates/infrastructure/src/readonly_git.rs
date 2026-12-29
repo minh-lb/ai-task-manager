@@ -433,6 +433,9 @@ mod tests {
             .mode(0o700)
             .create(&data)
             .unwrap();
+        // Production Database::open canonicalizes the private data root.
+        // macOS tempdir can be /var/... (an alias of /private/var/...).
+        let data = data.canonicalize().unwrap();
         let snapshot = CommittedSnapshot::create(
             &data,
             &atm_domain::Id::new().to_string(),
@@ -501,6 +504,9 @@ mod tests {
             .mode(0o700)
             .create(&data)
             .unwrap();
+        // Production Database::open canonicalizes the private data root.
+        // macOS tempdir can be /var/... (an alias of /private/var/...).
+        let data = data.canonicalize().unwrap();
         assert!(
             CommittedSnapshot::create(
                 &data,
@@ -525,6 +531,9 @@ mod tests {
             .mode(0o700)
             .create(&data)
             .unwrap();
+        // Production Database::open canonicalizes the private data root.
+        // macOS tempdir can be /var/... (an alias of /private/var/...).
+        let data = data.canonicalize().unwrap();
         let session = atm_domain::Id::new().to_string();
         let snapshot = CommittedSnapshot::create(
             &data,
@@ -540,5 +549,34 @@ mod tests {
         std::fs::write(&extra, "preserve").unwrap();
         assert!(snapshot.cleanup().is_err());
         assert_eq!(std::fs::read(extra).unwrap(), b"preserve");
+    }
+    #[tokio::test]
+    async fn alias_data_root_denied_but_canonical_root_works() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = fixture(&t.path().join("repo"), &atm_domain::Id::new().to_string()).await;
+        let data = t.path().join("data");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&data)
+            .unwrap();
+        let data = data.canonicalize().unwrap();
+        let alias = t.path().join("alias");
+        std::os::unix::fs::symlink(&data, &alias).unwrap();
+        let selection = || {
+            vec![ReadSelection {
+                repo: repo.clone(),
+                prefixes: vec![".".into()],
+            }]
+        };
+        assert!(
+            CommittedSnapshot::create(&alias, &atm_domain::Id::new().to_string(), selection())
+                .await
+                .is_err()
+        );
+        CommittedSnapshot::create(&data, &atm_domain::Id::new().to_string(), selection())
+            .await
+            .unwrap()
+            .cleanup()
+            .unwrap();
     }
 }
