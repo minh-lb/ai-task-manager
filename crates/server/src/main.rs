@@ -31,11 +31,33 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut data = None;
     let mut web = None;
     let mut port = 0u16;
+    let mut skill_command = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--data-dir" => data = Some(PathBuf::from(args.next().ok_or("missing data dir")?)),
             "--web-dir" => web = Some(PathBuf::from(args.next().ok_or("missing web dir")?)),
             "--port" => port = args.next().ok_or("missing port")?.parse()?,
+            "skill" => {
+                let action = args.next().ok_or("missing skill action")?;
+                match action.as_str() {
+                    "import" => {
+                        let path = PathBuf::from(args.next().ok_or("missing skill text path")?);
+                        if args.next().as_deref() != Some("--trust") || args.next().is_some() {
+                            return Err(
+                                "usage: atm-server [--data-dir DIR] skill import PATH --trust"
+                                    .into(),
+                            );
+                        }
+                        skill_command = Some(Some(path));
+                    }
+                    "list" if args.next().is_none() => skill_command = Some(None),
+                    _ => return Err(
+                        "usage: atm-server [--data-dir DIR] skill import PATH --trust | skill list"
+                            .into(),
+                    ),
+                }
+                break;
+            }
             _ => {
                 return Err(
                     "usage: atm-server [--data-dir DIR] [--web-dir DIR] [--port PORT] | --openapi"
@@ -49,6 +71,36 @@ async fn main() -> Result<(), Box<dyn Error>> {
         None => default_data_dir()?,
     })?;
     let db = Database::open(data.path()).await?;
+    if let Some(command) = skill_command {
+        match command {
+            Some(path) => println!(
+                "{}",
+                serde_json::to_string_pretty(&db.import_skill(&path, true).await?)?
+            ),
+            None => {
+                let mut cursor = None;
+                let mut items = Vec::new();
+                loop {
+                    let page = db
+                        .list_skills(atm_application::catalog::CatalogQuery {
+                            cursor,
+                            limit: 100,
+                            include_archived: false,
+                            q: None,
+                        })
+                        .await?;
+                    items.extend(page.items);
+                    cursor = page.next_cursor;
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            }
+        }
+        db.close().await;
+        return Ok(());
+    }
     let listener =
         tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await?;
     let addr = listener.local_addr()?;

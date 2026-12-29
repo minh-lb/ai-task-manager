@@ -56,6 +56,9 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           test "$(./node_modules/.bin/pi --version)" = 1.12.0
+      - name: Verify provider capability catalog against pinned Pi
+        working-directory: spikes/m0
+        run: node verify_provider_catalog.mjs
       - name: Exercise real Pi RPC against local fixture
         working-directory: spikes/m0
         run: python3 smoke_rpc.py

@@ -32,16 +32,16 @@ pub enum CatalogError {
     Json(#[from] serde_json::Error),
 }
 type Result<T> = std::result::Result<T, CatalogError>;
-fn now() -> String {
+pub(crate) fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
-fn id() -> String {
+pub(crate) fn id() -> String {
     Id::new().to_string()
 }
-fn name(value: &str) -> Result<String> {
+pub(crate) fn name(value: &str) -> Result<String> {
     valid_name(value).ok_or(CatalogError::Invalid)
 }
-fn ensure_revision(actual: i64, expected: i64) -> Result<()> {
+pub(crate) fn ensure_revision(actual: i64, expected: i64) -> Result<()> {
     if expected < 1 {
         Err(CatalogError::Invalid)
     } else if actual != expected {
@@ -50,14 +50,14 @@ fn ensure_revision(actual: i64, expected: i64) -> Result<()> {
         Ok(())
     }
 }
-fn active(archived: &Option<String>) -> Result<()> {
+pub(crate) fn active(archived: &Option<String>) -> Result<()> {
     if archived.is_some() {
         Err(CatalogError::InUse)
     } else {
         Ok(())
     }
 }
-fn unique(error: sqlx::Error) -> CatalogError {
+pub(crate) fn unique(error: sqlx::Error) -> CatalogError {
     if error
         .as_database_error()
         .is_some_and(|e| e.is_unique_violation())
@@ -67,10 +67,10 @@ fn unique(error: sqlx::Error) -> CatalogError {
         error.into()
     }
 }
-fn hash<T: Serialize>(v: &T) -> Result<String> {
+pub(crate) fn hash<T: Serialize>(v: &T) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(v)?)))
 }
-async fn replay<T: DeserializeOwned>(
+pub(crate) async fn replay<T: DeserializeOwned>(
     tx: &mut Transaction<'_, Sqlite>,
     op: &str,
     key: &str,
@@ -93,7 +93,7 @@ async fn replay<T: DeserializeOwned>(
     }
     Ok(None)
 }
-async fn save_replay<T: Serialize>(
+pub(crate) async fn save_replay<T: Serialize>(
     tx: &mut Transaction<'_, Sqlite>,
     op: &str,
     key: &str,
@@ -104,7 +104,7 @@ async fn save_replay<T: Serialize>(
         .bind(op).bind(key).bind(hash).bind(serde_json::to_string(value)?).bind(now()).execute(&mut **tx).await?;
     Ok(())
 }
-async fn record(
+pub(crate) async fn record(
     tx: &mut Transaction<'_, Sqlite>,
     entity: &str,
     kind: &str,
@@ -181,7 +181,7 @@ async fn repo_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<Repositor
             .ok_or(CatalogError::NotFound)?,
     )
 }
-fn cursor(q: &CatalogQuery) -> Result<Option<(String, String)>> {
+pub(crate) fn cursor(q: &CatalogQuery) -> Result<Option<(String, String)>> {
     if !(1..=100).contains(&q.limit) || q.q.as_ref().is_some_and(|s| s.len() > 200) {
         return Err(CatalogError::Cursor);
     }
@@ -207,10 +207,10 @@ fn cursor(q: &CatalogQuery) -> Result<Option<(String, String)>> {
     }
     Ok(Some((time, id)))
 }
-fn next_cursor(time: &str, id: &str) -> Result<String> {
+pub(crate) fn next_cursor(time: &str, id: &str) -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(time, id))?))
 }
-async fn high_water(tx: &mut Transaction<'_, Sqlite>) -> Result<i64> {
+pub(crate) async fn high_water(tx: &mut Transaction<'_, Sqlite>) -> Result<i64> {
     Ok(
         sqlx::query_scalar("SELECT COALESCE(MAX(seq),0) FROM events")
             .fetch_one(&mut **tx)

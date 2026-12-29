@@ -71,3 +71,7 @@ pub struct NewAudit {
 }
 
 pub mod catalog;
+
+pub mod settings;
+
+pub mod definitions;
