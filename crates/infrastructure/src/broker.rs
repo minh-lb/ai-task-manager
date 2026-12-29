@@ -1,0 +1,379 @@
+//! Trusted file-tool capability boundary. No HTTP filesystem endpoint or arbitrary host command.
+//! Each call revalidates exact current execution, approval, provisioned root and running agent attempt.
+use crate::{
+    Database, broker_fs::ScopedRoot, catalog::CatalogError, definitions, goal_versions,
+    tasks::task_tx,
+};
+use atm_application::{
+    definitions::{StepKind, ToolPolicySpec, canonical_hash},
+    goals::{GoalEnvelope, GoalSource},
+    tasks::TaskStatus,
+};
+use atm_domain::Id;
+use serde::{Deserialize, Serialize};
+use sqlx::{Row, Sqlite, Transaction};
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum BrokerError {
+    #[error("SCOPE_DENIED")]
+    ScopeDenied,
+    #[error("CONTENT_CONFLICT")]
+    Conflict,
+    #[error("LIMIT_EXCEEDED")]
+    LimitExceeded,
+    #[error("BROKER_UNAVAILABLE")]
+    Unavailable,
+}
+impl From<sqlx::Error> for BrokerError {
+    fn from(_: sqlx::Error) -> Self {
+        Self::Unavailable
+    }
+}
+impl From<serde_json::Error> for BrokerError {
+    fn from(_: serde_json::Error) -> Self {
+        Self::Unavailable
+    }
+}
+impl From<CatalogError> for BrokerError {
+    fn from(e: CatalogError) -> Self {
+        match e {
+            CatalogError::Sql(_) | CatalogError::Db(_) | CatalogError::Json(_) => Self::Unavailable,
+            _ => Self::ScopeDenied,
+        }
+    }
+}
+type Result<T> = std::result::Result<T, BrokerError>;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteExpectation {
+    Absent,
+    Sha256(String),
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileData {
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+    pub executable: bool,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    File,
+    Directory,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileEntry {
+    pub name: String,
+    pub kind: EntryKind,
+    pub size: Option<u64>,
+}
+#[derive(Clone, PartialEq, Eq)]
+struct Binding {
+    task_id: String,
+    goal_hash: String,
+    step_id: String,
+    attempt: i64,
+    fix_round: i64,
+    agent_id: String,
+    agent_hash: String,
+    policy_id: String,
+    policy_hash: String,
+}
+struct Authorized {
+    binding: Binding,
+    policy: ToolPolicySpec,
+    envelope: GoalEnvelope,
+}
+struct RepoAccess {
+    key: String,
+    prefixes: Vec<String>,
+}
+#[derive(Clone)]
+pub struct ToolBroker {
+    db: Database,
+    execution: String,
+    claim_token: String,
+    step_run: String,
+    binding: Binding,
+}
+fn valid_id(id: &str) -> bool {
+    id.parse::<Id>().is_ok_and(|i| i.to_string() == id)
+}
+async fn authorize(
+    tx: &mut Transaction<'_, Sqlite>,
+    execution: &str,
+    claim: &str,
+    step: &str,
+) -> Result<Authorized> {
+    let row=sqlx::query("SELECT e.task_id,e.goal_id,e.goal_hash,e.snapshot_json,e.status,s.step_id,s.attempt,s.fix_round,s.agent_version_id FROM executions e JOIN step_runs s ON s.execution_id=e.id WHERE e.id=? AND e.claim_token=? AND e.status IN ('RUNNING','VERIFYING','FIXING') AND e.stopped_confirmed=0 AND e.provisioned_at IS NOT NULL AND e.provisioning_token IS NOT NULL AND s.id=? AND s.status='RUNNING' AND s.kind='agent'").bind(execution).bind(claim).bind(step).fetch_optional(&mut **tx).await?.ok_or(BrokerError::ScopeDenied)?;
+    let task_id: String = row.try_get("task_id")?;
+    let goal_id: String = row.try_get("goal_id")?;
+    let goal_hash: String = row.try_get("goal_hash")?;
+    let status: String = row.try_get("status")?;
+    let envelope: GoalEnvelope = serde_json::from_str(&row.try_get::<String, _>("snapshot_json")?)?;
+    if envelope.schema_version != 1
+        || envelope.task_id != task_id
+        || envelope.hash()? != goal_hash
+        || !envelope.goal.questions.is_empty()
+    {
+        return Err(BrokerError::ScopeDenied);
+    }
+    let t = task_tx(tx, &task_id).await?;
+    if !matches!(
+        t.status,
+        TaskStatus::Running | TaskStatus::Verifying | TaskStatus::Fixing
+    ) || t.status.as_str() != status
+    {
+        return Err(BrokerError::ScopeDenied);
+    }
+    let current = t
+        .current_goal
+        .as_ref()
+        .filter(|g| g.approved && g.id == goal_id && g.hash == goal_hash)
+        .ok_or(BrokerError::ScopeDenied)?;
+    if !t
+        .effective_goal
+        .as_ref()
+        .is_some_and(|g| g.approved && g.id == goal_id && g.hash == goal_hash)
+    {
+        return Err(BrokerError::ScopeDenied);
+    }
+    let v = goal_versions::version(tx, &task_id, current.version).await?;
+    if v.source == GoalSource::DevelopmentFixture
+        || !v.approved
+        || !v.current
+        || v.id != goal_id
+        || v.hash != goal_hash
+    {
+        return Err(BrokerError::ScopeDenied);
+    }
+    let step_id: String = row.try_get("step_id")?;
+    let agent_id: String = row.try_get("agent_version_id")?;
+    let attempt: i64 = row.try_get("attempt")?;
+    let fix_round: i64 = row.try_get("fix_round")?;
+    if attempt < 1
+        || fix_round < 0
+        || !envelope.execution.steps.iter().any(|s| {
+            s.id == step_id
+                && s.kind == StepKind::Agent
+                && s.agent_version_id.as_deref() == Some(&agent_id)
+        })
+    {
+        return Err(BrokerError::ScopeDenied);
+    }
+    let running: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM step_runs WHERE execution_id=? AND status='RUNNING'",
+    )
+    .bind(execution)
+    .fetch_one(&mut **tx)
+    .await?;
+    if running != 1 {
+        return Err(BrokerError::ScopeDenied);
+    }
+    let agent = envelope
+        .execution
+        .agents
+        .iter()
+        .find(|a| a.agent_version_id == agent_id)
+        .ok_or(BrokerError::ScopeDenied)?;
+    let config = definitions::active_agent_version(tx, &agent_id).await?;
+    if canonical_hash(&config)? != agent.content_hash
+        || config.tool_policy_id != agent.tool_policy_id
+    {
+        return Err(BrokerError::ScopeDenied);
+    }
+    let policy = definitions::policy(tx, &agent.tool_policy_id).await?;
+    if !envelope
+        .policies
+        .tool_policies
+        .iter()
+        .any(|p| p.id == policy.id && p.hash == policy.content_hash)
+        || !policy.policy.read_approved_scope
+        || policy.policy.network
+        || policy.policy.arbitrary_shell
+    {
+        return Err(BrokerError::ScopeDenied);
+    }
+    let owned:i64=sqlx::query_scalar("SELECT count(*) FROM execution_repositories r JOIN repo_locks l ON l.execution_id=r.execution_id AND l.common_dir_key=r.common_dir_key WHERE r.execution_id=? AND r.provisioning_status='CREATED' AND r.workspace_key IS NOT NULL AND l.claim_token=?").bind(execution).bind(claim).fetch_one(&mut **tx).await?;
+    if envelope.repositories.is_empty() || owned != envelope.repositories.len() as i64 {
+        return Err(BrokerError::ScopeDenied);
+    }
+    for repo in &envelope.repositories {
+        let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM execution_repositories r JOIN repo_locks l ON l.execution_id=r.execution_id AND l.common_dir_key=r.common_dir_key WHERE r.execution_id=? AND r.repository_id=? AND r.canonical_path=? AND r.common_dir_key=? AND r.source_branch=? AND r.base_commit=? AND r.provisioning_status='CREATED' AND r.workspace_key IS NOT NULL AND l.claim_token=?)")
+            .bind(execution).bind(&repo.repository_id).bind(&repo.canonical_path).bind(&repo.common_dir_key).bind(&repo.source_branch).bind(&repo.base_commit).bind(claim).fetch_one(&mut **tx).await?;
+        if exists != 1 {
+            return Err(BrokerError::ScopeDenied);
+        }
+    }
+    Ok(Authorized {
+        binding: Binding {
+            task_id,
+            goal_hash,
+            step_id,
+            attempt,
+            fix_round,
+            agent_id,
+            agent_hash: agent.content_hash.clone(),
+            policy_id: policy.id,
+            policy_hash: policy.content_hash,
+        },
+        policy: policy.policy,
+        envelope,
+    })
+}
+async fn repository(
+    tx: &mut Transaction<'_, Sqlite>,
+    auth: &Authorized,
+    execution: &str,
+    repo: &str,
+    data: &std::path::Path,
+) -> Result<RepoAccess> {
+    if !valid_id(repo)
+        || !auth
+            .envelope
+            .repositories
+            .iter()
+            .any(|r| r.repository_id == repo)
+    {
+        return Err(BrokerError::ScopeDenied);
+    }
+    let scope = auth
+        .envelope
+        .goal
+        .scope
+        .iter()
+        .find(|s| s.repository_id == repo)
+        .ok_or(BrokerError::ScopeDenied)?;
+    let r=sqlx::query("SELECT workspace_path,workspace_key,working_branch FROM execution_repositories WHERE execution_id=? AND repository_id=? AND provisioning_status='CREATED'").bind(execution).bind(repo).fetch_optional(&mut **tx).await?.ok_or(BrokerError::ScopeDenied)?;
+    let path: String = r.try_get("workspace_path")?;
+    let key: Option<String> = r.try_get("workspace_key")?;
+    let branch: String = r.try_get("working_branch")?;
+    if std::path::Path::new(&path) != data.join("workspaces").join(execution).join(repo)
+        || branch != format!("atm/{execution}/{repo}")
+    {
+        return Err(BrokerError::ScopeDenied);
+    }
+    Ok(RepoAccess {
+        key: key.ok_or(BrokerError::ScopeDenied)?,
+        prefixes: scope.allowed_prefixes.clone(),
+    })
+}
+impl Database {
+    /// Runtime coordinator must also take this gate before revoking, moving, cleaning or
+    /// freezing candidate workspaces. Never give a model the gate or claim token.
+    pub async fn exclusive_tool_gate(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.tool_gate.clone().lock_owned().await
+    }
+    pub async fn open_tool_broker(
+        &self,
+        execution: &str,
+        claim_token: &str,
+        step_run: &str,
+    ) -> Result<ToolBroker> {
+        if !valid_id(execution) || !valid_id(claim_token) || !valid_id(step_run) {
+            return Err(BrokerError::ScopeDenied);
+        }
+        let _gate = self.exclusive_tool_gate().await;
+        let mut tx = self.pool().begin().await?;
+        let auth = authorize(&mut tx, execution, claim_token, step_run).await?;
+        tx.commit().await?;
+        Ok(ToolBroker {
+            db: self.clone(),
+            execution: execution.into(),
+            claim_token: claim_token.into(),
+            step_run: step_run.into(),
+            binding: auth.binding,
+        })
+    }
+}
+impl ToolBroker {
+    async fn operate<T: Send + 'static>(
+        &self,
+        repo: &str,
+        mutation: Option<(&str, u64)>,
+        operation: impl FnOnce(ScopedRoot) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let gate = self.db.exclusive_tool_gate().await;
+        let mut tx = self.db.pool().begin().await?;
+        let auth = authorize(&mut tx, &self.execution, &self.claim_token, &self.step_run).await?;
+        if auth.binding != self.binding || (mutation.is_some() && !auth.policy.write_approved_scope)
+        {
+            return Err(BrokerError::ScopeDenied);
+        }
+        let access = repository(&mut tx, &auth, &self.execution, repo, &self.db.data_root).await?;
+        tx.commit().await?;
+        if let Some((path, bytes)) = mutation {
+            crate::broker_fs::validate_mutation(&access.prefixes, path)?;
+            if bytes > crate::broker_fs::MAX_FILE {
+                return Err(BrokerError::LimitExceeded);
+            }
+            // Durable conservative reservation; never refund a failed or interrupted mutation.
+            // This bounds cumulative growth even when an agent repeatedly replaces files.
+            let mut quota = self
+                .db
+                .begin()
+                .await
+                .map_err(|_| BrokerError::Unavailable)?;
+            let changed=sqlx::query("UPDATE executions SET broker_written_bytes=broker_written_bytes+?,broker_mutations=broker_mutations+1 WHERE id=? AND claim_token=? AND status IN ('RUNNING','VERIFYING','FIXING') AND broker_written_bytes+?<=1073741824 AND broker_mutations<100000")
+                .bind(bytes as i64).bind(&self.execution).bind(&self.claim_token).bind(bytes as i64).execute(&mut *quota).await?.rows_affected();
+            if changed != 1 {
+                return Err(BrokerError::LimitExceeded);
+            }
+            quota.commit().await?;
+        }
+        let data = self.db.data_root.clone();
+        let data_key = self.db.data_root_key.clone();
+        let run = self.execution.clone();
+        let repo = repo.to_owned();
+        // Carry the owned gate INTO blocking work. If the caller cancels, the gate
+        // stays held until the filesystem operation actually returns.
+        tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            let root =
+                ScopedRoot::open(&data, &data_key, &run, &repo, &access.key, access.prefixes)?;
+            operation(root)
+        })
+        .await
+        .map_err(|_| BrokerError::Unavailable)?
+    }
+    pub async fn read(&self, repo: &str, path: &str) -> Result<FileData> {
+        let path = path.to_owned();
+        self.operate(repo, None, move |root| root.read(&path)).await
+    }
+    pub async fn list(&self, repo: &str, path: &str) -> Result<Vec<FileEntry>> {
+        let path = path.to_owned();
+        self.operate(repo, None, move |root| root.list(&path)).await
+    }
+    pub async fn write(
+        &self,
+        repo: &str,
+        path: &str,
+        bytes: Vec<u8>,
+        expected: WriteExpectation,
+    ) -> Result<String> {
+        let path = path.to_owned();
+        self.operate(repo, Some((path.as_str(), bytes.len() as u64)), {
+            let path = path.clone();
+            move |root| root.write(&path, &bytes, expected)
+        })
+        .await
+    }
+    pub async fn delete(&self, repo: &str, path: &str, expected: &str) -> Result<()> {
+        let path = path.to_owned();
+        let expected = expected.to_owned();
+        self.operate(repo, Some((path.as_str(), 0)), {
+            let path = path.clone();
+            move |root| root.delete(&path, &expected)
+        })
+        .await
+    }
+    pub async fn mkdir(&self, repo: &str, path: &str) -> Result<()> {
+        let path = path.to_owned();
+        self.operate(repo, Some((path.as_str(), 0)), {
+            let path = path.clone();
+            move |root| root.mkdir(&path)
+        })
+        .await
+    }
+}

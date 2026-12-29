@@ -59,6 +59,10 @@ fn private_meta(path: &Path) -> Result<fs::Metadata> {
     }
     Ok(m)
 }
+pub(crate) fn workspace_key(path: &Path) -> Result<String> {
+    let m = private_meta(path)?;
+    Ok(format!("{}:{}", m.dev(), m.ino()))
+}
 pub(crate) fn private_parent(path: &Path) -> Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}

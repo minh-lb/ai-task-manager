@@ -826,3 +826,363 @@ async fn preexisting_workspace_preserved_and_concurrent_provision_is_fenced() {
         "INTERRUPTED"
     );
 }
+
+async fn broker_fixture(
+    f: &Fixture,
+    repo_index: usize,
+    policy: &str,
+    prefix: &str,
+) -> (atm_infrastructure::scheduler::Claim, String) {
+    let source = f.temp.path().join(format!("repo{repo_index}"));
+    std::fs::create_dir(source.join("src")).unwrap();
+    std::fs::create_dir(source.join("src2")).unwrap();
+    std::fs::write(source.join("src/file"), b"original").unwrap();
+    std::fs::write(source.join("src2/secret"), b"out-of-scope").unwrap();
+    git(&source, &["add", "."]);
+    commit(&source, "broker fixture");
+    let provider: String = sqlx::query_scalar("SELECT id FROM providers LIMIT 1")
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    let key = format!("broker-agent-{repo_index}");
+    let agent =
+        f.db.create_agent(
+            AgentConfig {
+                name: key.clone(),
+                provider_id: provider,
+                model: "gpt-5.2".into(),
+                system_prompt: "Use only approved tools".into(),
+                skill_version_ids: vec![],
+                tool_policy_id: policy.into(),
+                timeout_seconds: 600,
+            },
+            &key,
+        )
+        .await
+        .unwrap()
+        .latest_version
+        .id;
+    let title = format!("broker-task-{repo_index}");
+    let t =
+        f.db.create_task(
+            TaskCreate {
+                title: title.clone(),
+                instructions: "Fixture".into(),
+                project_id: f.project.clone(),
+                repository_ids: vec![f.repos[repo_index].clone()],
+                execution: ExecutionSelection::SingleAgent {
+                    agent_version_id: agent.clone(),
+                },
+                priority: Priority::High,
+                start_mode: StartMode::Auto,
+            },
+            &title,
+        )
+        .await
+        .unwrap();
+    let j =
+        f.db.start_goal_job(&t.id, 1, None, None, &title, true)
+            .await
+            .unwrap();
+    for _ in 0..250 {
+        let j = f.db.get_goal_job(&j.id).await.unwrap();
+        if j.status == "SUCCEEDED" {
+            break;
+        }
+        assert!(matches!(j.status.as_str(), "QUEUED" | "RUNNING"), "{j:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let v = f.db.get_goal_version(&t.id, 1).await.unwrap();
+    let mut goal = v.envelope.goal;
+    goal.constraints = vec![];
+    goal.scope[0].allowed_prefixes = vec![prefix.into()];
+    f.db.edit_goal(
+        &t.id,
+        EditGoal {
+            revision: 3,
+            base_version: 1,
+            goal,
+        },
+        &title,
+    )
+    .await
+    .unwrap();
+    let v = f.db.get_goal_version(&t.id, 2).await.unwrap();
+    f.db.approve_goal(
+        &t.id,
+        ApproveGoal {
+            revision: 4,
+            version: 2,
+            hash: v.hash,
+        },
+        &title,
+    )
+    .await
+    .unwrap();
+    let c =
+        f.db.claim_next(Utc::now() + Duration::seconds(1))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(c.task_id, t.id);
+    assert_eq!(
+        f.db.provision_claim(&c.id, &c.claim_token).await.unwrap(),
+        atm_infrastructure::workspace::ProvisionOutcome::Ready
+    );
+    // Trusted coordinator transition is injected only in this fixture, not via an HTTP route.
+    sqlx::query("UPDATE executions SET status='RUNNING' WHERE id=?")
+        .bind(&c.id)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    let step = atm_domain::Id::new().to_string();
+    sqlx::query("INSERT INTO step_runs(id,execution_id,step_id,attempt,kind,agent_version_id,status) VALUES(?,?,'agent',1,'agent',?,'RUNNING')").bind(&step).bind(&c.id).bind(&agent).execute(f.db.pool()).await.unwrap();
+    (c, step)
+}
+#[tokio::test]
+async fn broker_developer_scoped_files_exact_hash_and_revocation() {
+    use atm_infrastructure::broker::{BrokerError, WriteExpectation};
+    let f = Fixture::new().await;
+    let (c, step) = broker_fixture(&f, 0, DEVELOPER_POLICY, "src").await;
+    let rid = &f.repos[0];
+    let b =
+        f.db.open_tool_broker(&c.id, &c.claim_token, &step)
+            .await
+            .unwrap();
+    assert!(f.db.open_tool_broker(&c.id, "wrong", &step).await.is_err());
+    let listing = b.list(rid, ".").await.unwrap();
+    assert_eq!(
+        listing.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        vec!["src"]
+    );
+    let read = b.read(rid, "src/file").await.unwrap();
+    assert_eq!(read.bytes, b"original");
+    assert!(matches!(
+        b.read(rid, "src2/secret").await,
+        Err(BrokerError::ScopeDenied)
+    ));
+    for invalid in [
+        "../file",
+        "/etc/passwd",
+        "src/../src2/secret",
+        "src/／file",
+        "src/.git/config",
+        "src/．git/config",
+        "SRC/file",
+    ] {
+        assert!(b.read(rid, invalid).await.is_err(), "{invalid}");
+    }
+    assert!(b.read(&f.repos[1], "src/file").await.is_err());
+    assert!(matches!(
+        b.write(rid, "src/file", b"wrong".to_vec(), WriteExpectation::Absent)
+            .await,
+        Err(BrokerError::Conflict)
+    ));
+    assert!(matches!(
+        b.write(
+            rid,
+            "src/file",
+            b"wrong".to_vec(),
+            WriteExpectation::Sha256("0".repeat(64))
+        )
+        .await,
+        Err(BrokerError::Conflict)
+    ));
+    let changed = b
+        .write(
+            rid,
+            "src/file",
+            b"updated".to_vec(),
+            WriteExpectation::Sha256(read.sha256),
+        )
+        .await
+        .unwrap();
+    assert_eq!(b.read(rid, "src/file").await.unwrap().bytes, b"updated");
+    assert!(b.delete(rid, "src/file", &"0".repeat(64)).await.is_err());
+    b.delete(rid, "src/file", &changed).await.unwrap();
+    b.mkdir(rid, "src/newdir").await.unwrap();
+    b.write(
+        rid,
+        "src/newdir/new",
+        b"new".to_vec(),
+        WriteExpectation::Absent,
+    )
+    .await
+    .unwrap();
+    assert!(
+        b.write(
+            rid,
+            "src2/secret",
+            b"evil".to_vec(),
+            WriteExpectation::Sha256("0".repeat(64))
+        )
+        .await
+        .is_err()
+    );
+    let w = &c.repositories[0].workspace_path;
+    assert_eq!(
+        std::fs::read(w.join("src2/secret")).unwrap(),
+        b"out-of-scope"
+    );
+    std::os::unix::fs::symlink(w.join("src2/secret"), w.join("src/link")).unwrap();
+    std::fs::hard_link(w.join("src2/secret"), w.join("src/hard")).unwrap();
+    assert!(b.read(rid, "src/link").await.is_err());
+    assert!(b.read(rid, "src/hard").await.is_err());
+    assert!(
+        b.write(rid, "src/link", b"evil".to_vec(), WriteExpectation::Absent)
+            .await
+            .is_err()
+    );
+    assert!(
+        b.delete(
+            rid,
+            "src/hard",
+            &atm_application::definitions::text_hash(b"out-of-scope")
+        )
+        .await
+        .is_err()
+    );
+    std::fs::rename(w.join("src/newdir"), w.join("src/old")).unwrap();
+    std::os::unix::fs::symlink(w.join("src2"), w.join("src/newdir")).unwrap();
+    assert!(b.read(rid, "src/newdir/secret").await.is_err());
+    // Concurrent compare-and-swap under the manager gate: one update, one conflict.
+    let hash = b.read(rid, "src/old/new").await.unwrap().sha256;
+    let (a, b_result) = tokio::join!(
+        b.write(
+            rid,
+            "src/old/new",
+            b"one".to_vec(),
+            WriteExpectation::Sha256(hash.clone())
+        ),
+        b.write(
+            rid,
+            "src/old/new",
+            b"two".to_vec(),
+            WriteExpectation::Sha256(hash)
+        )
+    );
+    assert_eq!([a, b_result].iter().filter(|r| r.is_ok()).count(), 1);
+    b.write(rid, "src/Case", b"case".to_vec(), WriteExpectation::Absent)
+        .await
+        .unwrap();
+    assert!(
+        b.write(
+            rid,
+            "src/case",
+            b"collision".to_vec(),
+            WriteExpectation::Absent
+        )
+        .await
+        .is_err()
+    );
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(w.join("src/Case"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let original = b.read(rid, "src/Case").await.unwrap();
+    assert!(original.executable);
+    b.write(
+        rid,
+        "src/Case",
+        b"replacement".to_vec(),
+        WriteExpectation::Sha256(original.sha256),
+    )
+    .await
+    .unwrap();
+    assert!(b.read(rid, "src/Case").await.unwrap().executable);
+    assert!(matches!(
+        b.write(
+            rid,
+            "src/large",
+            vec![0; 1024 * 1024 + 1],
+            WriteExpectation::Absent
+        )
+        .await,
+        Err(BrokerError::LimitExceeded)
+    ));
+    assert!(!w.join("src/large").exists());
+    sqlx::query("UPDATE executions SET broker_mutations=100000 WHERE id=?")
+        .bind(&c.id)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        b.write(rid, "src/limited", b"no".to_vec(), WriteExpectation::Absent)
+            .await,
+        Err(BrokerError::LimitExceeded)
+    ));
+    assert!(!w.join("src/limited").exists());
+
+    assert_eq!(
+        std::fs::read(w.join("src2/secret")).unwrap(),
+        b"out-of-scope"
+    );
+    let _guard = f.db.exclusive_tool_gate().await;
+    sqlx::query("UPDATE step_runs SET status='CANCELLED' WHERE id=?")
+        .bind(&step)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    drop(_guard);
+    assert!(b.read(rid, "src/old/new").await.is_err());
+    assert!(
+        sqlx::query("UPDATE step_runs SET status='RUNNING' WHERE id=?")
+            .bind(&step)
+            .execute(f.db.pool())
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE step_runs SET attempt=2 WHERE id=?")
+            .bind(&step)
+            .execute(f.db.pool())
+            .await
+            .is_err()
+    );
+}
+#[tokio::test]
+async fn broker_read_only_policies_and_workspace_root_fence() {
+    use atm_application::definitions::{REVIEWER_POLICY, TESTER_POLICY};
+    let f = Fixture::new().await;
+    let (c, step) = broker_fixture(&f, 0, REVIEWER_POLICY, ".").await;
+    let b =
+        f.db.open_tool_broker(&c.id, &c.claim_token, &step)
+            .await
+            .unwrap();
+    let r = b.read(&f.repos[0], "src/file").await.unwrap();
+    assert!(
+        b.write(
+            &f.repos[0],
+            "src/file",
+            b"bad".to_vec(),
+            atm_infrastructure::broker::WriteExpectation::Sha256(r.sha256.clone())
+        )
+        .await
+        .is_err()
+    );
+    assert!(b.delete(&f.repos[0], "src/file", &r.sha256).await.is_err());
+    assert!(b.read(&f.repos[0], ".git").await.is_err());
+    let entries = b.list(&f.repos[0], ".").await.unwrap();
+    assert!(!entries.iter().any(|e| e.name == ".git"));
+
+    let (c2, s2) = broker_fixture(&f, 1, TESTER_POLICY, ".").await;
+    let b2 =
+        f.db.open_tool_broker(&c2.id, &c2.claim_token, &s2)
+            .await
+            .unwrap();
+    assert_eq!(
+        b2.read(&f.repos[1], "src/file").await.unwrap().bytes,
+        b"original"
+    );
+    assert!(b2.mkdir(&f.repos[1], "new").await.is_err());
+    let w = &c2.repositories[0].workspace_path;
+    std::fs::rename(w, w.with_extension("moved")).unwrap();
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(w).unwrap();
+    std::fs::write(w.join("sentinel"), b"replacement").unwrap();
+    assert!(b2.read(&f.repos[1], "sentinel").await.is_err());
+    assert!(
+        f.db.open_tool_broker(&c2.id, &c2.claim_token, &step)
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(w.join("sentinel")).unwrap(), b"replacement");
+}

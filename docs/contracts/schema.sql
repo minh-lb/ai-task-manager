@@ -110,7 +110,9 @@ CREATE TABLE executions (
   status TEXT NOT NULL CHECK(status IN ('PREPARING','RUNNING','VERIFYING','FIXING','AWAITING_ACCEPTANCE',
     'BLOCKED','STOPPING','STOPPED','INTERRUPTED','COMPLETED','FAILED')),
   runner_id TEXT, claim_token TEXT NOT NULL UNIQUE, runner_identity_json TEXT CHECK(runner_identity_json IS NULL OR json_valid(runner_identity_json)),
-  heartbeat_at TEXT, provisioning_token TEXT, provisioned_at TEXT, stopped_confirmed INTEGER NOT NULL DEFAULT 0 CHECK(stopped_confirmed IN (0,1)),
+  heartbeat_at TEXT, provisioning_token TEXT, provisioned_at TEXT,
+  broker_written_bytes INTEGER NOT NULL DEFAULT 0 CHECK(broker_written_bytes BETWEEN 0 AND 1073741824),
+  broker_mutations INTEGER NOT NULL DEFAULT 0 CHECK(broker_mutations BETWEEN 0 AND 100000), stopped_confirmed INTEGER NOT NULL DEFAULT 0 CHECK(stopped_confirmed IN (0,1)),
   fix_rounds INTEGER NOT NULL DEFAULT 0 CHECK(fix_rounds>=0), workspace_digest TEXT, candidate_digest TEXT, failure_reason TEXT,
   pending_repair_json TEXT CHECK(pending_repair_json IS NULL OR json_valid(pending_repair_json)),
   revision INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT,
@@ -130,7 +132,7 @@ CREATE TABLE repo_locks (
 CREATE TABLE execution_repositories (
   execution_id TEXT NOT NULL REFERENCES executions(id), repository_id TEXT NOT NULL REFERENCES repositories(id),
   canonical_path TEXT NOT NULL, common_dir_key TEXT NOT NULL, source_branch TEXT NOT NULL,
-  base_commit TEXT NOT NULL, working_branch TEXT NOT NULL, workspace_path TEXT NOT NULL UNIQUE,
+  base_commit TEXT NOT NULL, working_branch TEXT NOT NULL, workspace_path TEXT NOT NULL UNIQUE, workspace_key TEXT,
   provisioning_status TEXT NOT NULL CHECK(provisioning_status IN ('PENDING','CREATED','FAILED','CLEANUP_NEEDED','REMOVED')),
   result_commit TEXT, diff_digest TEXT, PRIMARY KEY(execution_id,repository_id)
 );
@@ -273,3 +275,14 @@ CREATE TRIGGER skill_version_no_delete BEFORE DELETE ON skill_versions BEGIN SEL
 CREATE TRIGGER no_fixture_goal_approval BEFORE INSERT ON goal_approvals
 WHEN EXISTS(SELECT 1 FROM goal_versions WHERE id=NEW.goal_id AND source='development_fixture')
 BEGIN SELECT RAISE(ABORT,'development fixture cannot authorize execution'); END;
+
+CREATE TRIGGER step_run_identity_immutable
+BEFORE UPDATE OF id,execution_id,step_id,attempt,fix_round,kind,agent_version_id ON step_runs
+BEGIN SELECT RAISE(ABORT,'step run identity is immutable'); END;
+CREATE TRIGGER step_run_no_reactivation
+BEFORE UPDATE OF status ON step_runs
+WHEN OLD.status IN ('PASSED','FAILED','BLOCKED','CANCELLED','SKIPPED') AND NEW.status IN ('PENDING','RUNNING')
+BEGIN SELECT RAISE(ABORT,'terminal step run cannot be reactivated'); END;
+CREATE TRIGGER workspace_key_immutable
+BEFORE UPDATE OF workspace_key ON execution_repositories WHEN OLD.workspace_key IS NOT NULL AND NEW.workspace_key IS NOT OLD.workspace_key
+BEGIN SELECT RAISE(ABORT,'workspace identity is immutable'); END;

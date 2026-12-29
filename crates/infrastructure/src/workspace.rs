@@ -144,10 +144,10 @@ impl Database {
         tx.commit().await?;
         Ok(saga)
     }
-    async fn mark_created(&self, s: &Saga, repo: &str) -> Result<()> {
+    async fn mark_created(&self, s: &Saga, repo: &str, workspace_key: &str) -> Result<()> {
         let mut tx = self.begin().await?;
         let rev = fence(&mut tx, s).await?;
-        let n=sqlx::query("UPDATE execution_repositories SET provisioning_status='CREATED' WHERE execution_id=? AND repository_id=? AND provisioning_status='PENDING'").bind(&s.id).bind(repo).execute(&mut *tx).await?.rows_affected();
+        let n=sqlx::query("UPDATE execution_repositories SET provisioning_status='CREATED',workspace_key=? WHERE execution_id=? AND repository_id=? AND provisioning_status='PENDING'").bind(workspace_key).bind(&s.id).bind(repo).execute(&mut *tx).await?.rows_affected();
         if n != 1 {
             return Err(CatalogError::InUse);
         }
@@ -298,7 +298,11 @@ impl Database {
             }
             // A database/fencing failure after FS work leaves the durable intent and locks
             // intact for startup reconciliation. Never erase work after losing authority.
-            self.mark_created(&s, &repo.repository_id).await?;
+            let key = match workspace_git::workspace_key(&repo.workspace_path) {
+                Ok(key) => key,
+                Err(e) => return self.failed_provision(&s, Some(&root), e).await,
+            };
+            self.mark_created(&s, &repo.repository_id, &key).await?;
         }
         if let Err(e) = root.check() {
             return self.failed_provision(&s, Some(&root), e).await;

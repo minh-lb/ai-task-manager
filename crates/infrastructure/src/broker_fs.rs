@@ -1,0 +1,398 @@
+//! Capability-scoped file access. No path-following I/O through untrusted workspace names.
+//! The manager gate excludes other broker writes, revocation, and snapshot mounting.
+use super::broker::{BrokerError, EntryKind, FileData, FileEntry, WriteExpectation};
+use atm_application::{
+    catalog::valid_relative,
+    definitions::text_hash,
+    goals::{portable_alias, prefix_contains},
+};
+use rustix::{
+    fd::OwnedFd,
+    fs::{self, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, Stat},
+    io::Errno,
+};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::Path,
+};
+type Result<T> = std::result::Result<T, BrokerError>;
+pub(crate) const MAX_FILE: u64 = 1024 * 1024;
+const MAX_SCAN: usize = 100_000;
+const MAX_LIST: usize = 1000;
+fn denied<T>() -> Result<T> {
+    Err(BrokerError::ScopeDenied)
+}
+fn io_error(e: Errno) -> BrokerError {
+    match e {
+        Errno::NOENT | Errno::LOOP | Errno::NOTDIR | Errno::ACCESS | Errno::PERM => {
+            BrokerError::ScopeDenied
+        }
+        Errno::EXIST => BrokerError::Conflict,
+        _ => BrokerError::Unavailable,
+    }
+}
+fn safe_component(s: &str) -> bool {
+    if s.is_empty() || s.len() > 255 || !valid_relative(s) || s == "." || s.contains('/') {
+        return false;
+    }
+    let alias = portable_alias(s);
+    !matches!(alias.as_str(), "" | "." | ".." | ".git")
+        && !alias.contains('/')
+        && !alias.contains('\\')
+        && !alias.chars().any(char::is_control)
+        && !alias.starts_with(".atm-tmp-")
+}
+fn parts(path: &str, allow_root: bool) -> Result<Vec<&str>> {
+    if path == "." && allow_root {
+        return Ok(vec![]);
+    }
+    if !valid_relative(path) || path == "." {
+        return denied();
+    }
+    let result: Vec<_> = path.split('/').collect();
+    if result.len() > 64 || !result.iter().all(|p| safe_component(p)) {
+        return denied();
+    }
+    Ok(result)
+}
+fn inside(prefixes: &[String], path: &str) -> bool {
+    prefixes.iter().any(|p| prefix_contains(p, path))
+}
+fn visible(prefixes: &[String], path: &str) -> bool {
+    inside(prefixes, path) || prefixes.iter().any(|p| prefix_contains(path, p))
+}
+pub(crate) fn validate_mutation(prefixes: &[String], path: &str) -> Result<()> {
+    parts(path, false)?;
+    if !inside(prefixes, path) {
+        return denied();
+    }
+    Ok(())
+}
+fn directory_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+fn regular_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC
+}
+fn owned_dir(st: &Stat) -> bool {
+    FileType::from_raw_mode(st.st_mode) == FileType::Directory
+        && st.st_uid == crate::effective_uid()
+        && st.st_mode & 0o077 == 0
+}
+fn owned_file(st: &Stat) -> bool {
+    FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
+        && st.st_uid == crate::effective_uid()
+        && st.st_nlink == 1
+        && st.st_mode & 0o077 == 0
+}
+fn same(a: &Stat, b: &Stat) -> bool {
+    a.st_dev == b.st_dev && a.st_ino == b.st_ino
+}
+fn key(s: &Stat) -> String {
+    format!("{}:{}", s.st_dev, s.st_ino)
+}
+fn scan(dir: &OwnedFd) -> Result<Vec<String>> {
+    let mut d = Dir::read_from(dir).map_err(io_error)?;
+    let mut names = vec![];
+    while let Some(item) = d.read() {
+        let entry = item.map_err(io_error)?;
+        let name = entry
+            .file_name()
+            .to_str()
+            .map_err(|_| BrokerError::ScopeDenied)?;
+        if matches!(name, "." | "..") {
+            continue;
+        }
+        if names.len() >= MAX_SCAN {
+            return Err(BrokerError::LimitExceeded);
+        }
+        names.push(name.to_owned());
+    }
+    Ok(names)
+}
+/// Reject case/Unicode aliases even on filesystems that would resolve them to an existing name.
+fn lookup(dir: &OwnedFd, name: &str) -> Result<Option<Stat>> {
+    let alias = portable_alias(name);
+    let mut found = false;
+    for actual in scan(dir)? {
+        if actual == name {
+            found = true;
+        } else if portable_alias(&actual) == alias {
+            return denied();
+        }
+    }
+    match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) if found => Ok(Some(st)),
+        Ok(_) => denied(),
+        Err(Errno::NOENT) if !found => Ok(None),
+        Err(Errno::NOENT) => Err(BrokerError::Conflict),
+        Err(e) => Err(io_error(e)),
+    }
+}
+fn open_dir(parent: &OwnedFd, name: &str) -> Result<OwnedFd> {
+    let st = lookup(parent, name)?.ok_or(BrokerError::ScopeDenied)?;
+    if !owned_dir(&st) {
+        return denied();
+    }
+    let fd = fs::openat(parent, name, directory_flags(), Mode::empty()).map_err(io_error)?;
+    let actual = fs::fstat(&fd).map_err(io_error)?;
+    if !owned_dir(&actual) || !same(&st, &actual) {
+        return denied();
+    }
+    Ok(fd)
+}
+pub(crate) struct ScopedRoot {
+    root: OwnedFd,
+    staging: OwnedFd,
+    prefixes: Vec<String>,
+}
+impl ScopedRoot {
+    pub(crate) fn open(
+        data: &Path,
+        data_key: &str,
+        execution: &str,
+        repo: &str,
+        workspace_key: &str,
+        prefixes: Vec<String>,
+    ) -> Result<Self> {
+        let start = fs::open(data, directory_flags(), Mode::empty()).map_err(io_error)?;
+        let st = fs::fstat(&start).map_err(io_error)?;
+        if !owned_dir(&st) || key(&st) != data_key {
+            return denied();
+        }
+        let workspaces = open_dir(&start, "workspaces")?;
+        let run = open_dir(&workspaces, execution)?;
+        let root = open_dir(&run, repo)?;
+        if key(&fs::fstat(&root).map_err(io_error)?) != workspace_key {
+            return denied();
+        }
+        Ok(Self {
+            root,
+            staging: run,
+            prefixes,
+        })
+    }
+    fn directory(&self, components: &[&str]) -> Result<OwnedFd> {
+        let mut dir =
+            fs::openat(&self.root, ".", directory_flags(), Mode::empty()).map_err(io_error)?;
+        for component in components {
+            dir = open_dir(&dir, component)?;
+        }
+        Ok(dir)
+    }
+    fn parent<'a>(&self, path: &'a str) -> Result<(OwnedFd, &'a str)> {
+        let p = parts(path, false)?;
+        if !inside(&self.prefixes, path) {
+            return denied();
+        }
+        let (name, parents) = p.split_last().ok_or(BrokerError::ScopeDenied)?;
+        Ok((self.directory(parents)?, *name))
+    }
+    pub(crate) fn read(&self, path: &str) -> Result<FileData> {
+        let (dir, name) = self.parent(path)?;
+        let (data, _) = read_leaf(&dir, name)?;
+        Ok(data)
+    }
+    pub(crate) fn list(&self, path: &str) -> Result<Vec<FileEntry>> {
+        let components = parts(path, true)?;
+        if !visible(&self.prefixes, path) {
+            return denied();
+        }
+        let dir = self.directory(&components)?;
+        let mut out = Vec::new();
+        let names = scan(&dir)?;
+        let mut aliases = std::collections::HashMap::<String, usize>::new();
+        for name in &names {
+            if safe_component(name) {
+                *aliases.entry(portable_alias(name)).or_default() += 1;
+            }
+        }
+        for name in names {
+            if !safe_component(&name) {
+                continue;
+            }
+            let relative = if path == "." {
+                name.clone()
+            } else {
+                format!("{path}/{name}")
+            };
+            if !visible(&self.prefixes, &relative) {
+                continue;
+            }
+            if aliases.get(&portable_alias(&name)).copied() != Some(1) {
+                return denied();
+            }
+            let st =
+                fs::statat(&dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(io_error)?;
+            let kind = if owned_dir(&st) {
+                EntryKind::Directory
+            } else if owned_file(&st) && inside(&self.prefixes, &relative) {
+                EntryKind::File
+            } else {
+                return denied();
+            };
+            if out.len() >= MAX_LIST {
+                return Err(BrokerError::LimitExceeded);
+            }
+            out.push(FileEntry {
+                name,
+                kind,
+                size: (kind == EntryKind::File).then_some(st.st_size as u64),
+            });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+    pub(crate) fn mkdir(&self, path: &str) -> Result<()> {
+        let (dir, name) = self.parent(path)?;
+        if lookup(&dir, name)?.is_some() {
+            return Err(BrokerError::Conflict);
+        }
+        fs::mkdirat(&dir, name, Mode::RUSR | Mode::WUSR | Mode::XUSR).map_err(io_error)?;
+        fs::fsync(&dir).map_err(io_error)?;
+        Ok(())
+    }
+    pub(crate) fn write(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        expected: WriteExpectation,
+    ) -> Result<String> {
+        if bytes.len() as u64 > MAX_FILE {
+            return Err(BrokerError::LimitExceeded);
+        }
+        let (dir, name) = self.parent(path)?;
+        let old = match &expected {
+            WriteExpectation::Absent => {
+                if lookup(&dir, name)?.is_some() {
+                    return Err(BrokerError::Conflict);
+                }
+                None
+            }
+            WriteExpectation::Sha256(hash) => {
+                let (data, st) = read_leaf(&dir, name)?;
+                if data.sha256 != *hash {
+                    return Err(BrokerError::Conflict);
+                }
+                Some((st, data.executable))
+            }
+        };
+        let temp = format!(".atm-tmp-{}", atm_domain::Id::new());
+        let mut mode = Mode::RUSR | Mode::WUSR;
+        if old.as_ref().is_some_and(|(_, executable)| *executable) {
+            mode |= Mode::XUSR;
+        }
+        let fd = fs::openat(
+            &self.staging,
+            temp.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            mode,
+        )
+        .map_err(io_error)?;
+        let mut cleanup = Temp {
+            dir: &self.staging,
+            name: &temp,
+            armed: true,
+        };
+        let mut file = File::from(fd);
+        file.write_all(bytes)
+            .map_err(|_| BrokerError::Unavailable)?;
+        file.sync_all().map_err(|_| BrokerError::Unavailable)?;
+        drop(file);
+        if let Some((st, _)) = old {
+            let (current, actual) = read_leaf(&dir, name)?;
+            if !same(&st, &actual)
+                || !matches!(expected,WriteExpectation::Sha256(ref h) if h==&current.sha256)
+            {
+                return Err(BrokerError::Conflict);
+            }
+            // Replacement targets a directory entry, never follows a symlink or writes an old inode.
+            fs::renameat(&self.staging, temp.as_str(), &dir, name).map_err(io_error)?;
+        } else {
+            if lookup(&dir, name)?.is_some() {
+                return Err(BrokerError::Conflict);
+            }
+            fs::renameat_with(
+                &self.staging,
+                temp.as_str(),
+                &dir,
+                name,
+                RenameFlags::NOREPLACE,
+            )
+            .map_err(io_error)?;
+        }
+        cleanup.armed = false;
+        fs::fsync(&dir).map_err(io_error)?;
+        fs::fsync(&self.staging).map_err(io_error)?;
+        Ok(text_hash(bytes))
+    }
+    pub(crate) fn delete(&self, path: &str, expected: &str) -> Result<()> {
+        let (dir, name) = self.parent(path)?;
+        let (data, st) = read_leaf(&dir, name)?;
+        if data.sha256 != expected {
+            return Err(BrokerError::Conflict);
+        }
+        let current = lookup(&dir, name)?.ok_or(BrokerError::Conflict)?;
+        if !owned_file(&current) || !same(&st, &current) {
+            return Err(BrokerError::Conflict);
+        }
+        fs::unlinkat(&dir, name, AtFlags::empty()).map_err(io_error)?;
+        fs::fsync(&dir).map_err(io_error)?;
+        Ok(())
+    }
+}
+struct Temp<'a> {
+    dir: &'a OwnedFd,
+    name: &'a str,
+    armed: bool,
+}
+impl Drop for Temp<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::unlinkat(self.dir, self.name, AtFlags::empty());
+        }
+    }
+}
+fn read_leaf(dir: &OwnedFd, name: &str) -> Result<(FileData, Stat)> {
+    let before = lookup(dir, name)?.ok_or(BrokerError::ScopeDenied)?;
+    if !owned_file(&before) {
+        return denied();
+    }
+    if before.st_size < 0 || before.st_size as u64 > MAX_FILE {
+        return Err(BrokerError::LimitExceeded);
+    }
+    let fd = fs::openat(dir, name, regular_flags(), Mode::empty()).map_err(io_error)?;
+    let actual = fs::fstat(&fd).map_err(io_error)?;
+    if !owned_file(&actual) || !same(&before, &actual) {
+        return denied();
+    }
+    let mut bytes = Vec::new();
+    let mut file = File::from(fd);
+    (&mut file)
+        .take(MAX_FILE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| BrokerError::Unavailable)?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(BrokerError::LimitExceeded);
+    }
+    let after = fs::fstat(&file).map_err(io_error)?;
+    if !owned_file(&after)
+        || !same(&actual, &after)
+        || u64::try_from(after.st_size).ok() != Some(bytes.len() as u64)
+    {
+        return Err(BrokerError::Conflict);
+    }
+    let current = lookup(dir, name)?.ok_or(BrokerError::Conflict)?;
+    if !owned_file(&current) || !same(&after, &current) {
+        return Err(BrokerError::Conflict);
+    }
+    Ok((
+        FileData {
+            sha256: text_hash(&bytes),
+            bytes,
+            executable: after.st_mode & 0o111 != 0,
+        },
+        after,
+    ))
+}
