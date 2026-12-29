@@ -87,6 +87,7 @@ impl ToolRequest {
 enum Authority {
     Execution(Box<ToolBroker>),
     Goal(Box<crate::readonly_git::GoalReadBroker>),
+    Chat(Box<crate::readonly_git::ChatReadBroker>),
     #[cfg(test)]
     Fixture,
 }
@@ -113,6 +114,7 @@ impl Authority {
     fn cleanup(self) -> Result<()> {
         match self {
             Self::Goal(b) => b.cleanup().map_err(|_| BridgeError::Uncertain),
+            Self::Chat(b) => b.cleanup().map_err(|_| BridgeError::Uncertain),
             _ => Ok(()),
         }
     }
@@ -167,6 +169,22 @@ impl Authority {
                 ToolRequest::Mkdir { repo, path } => b.mkdir(repo, path).await.map(|_| json!({})),
             },
             Self::Goal(b) => match request {
+                ToolRequest::Read { repo, path } => match b.read(repo, path).await {
+                    Ok(file) => match String::from_utf8(file.bytes) {
+                        Ok(text) => Ok(
+                            json!({"text":text,"sha256":file.sha256,"executable":file.executable}),
+                        ),
+                        Err(_) => return denied("NON_TEXT_FILE"),
+                    },
+                    Err(e) => Err(e),
+                },
+                ToolRequest::List { repo, path } => b
+                    .list(repo, path)
+                    .await
+                    .map(|entries| json!({"entries":entries})),
+                _ => Err(BrokerError::ScopeDenied),
+            },
+            Self::Chat(b) => match request {
                 ToolRequest::Read { repo, path } => match b.read(repo, path).await {
                     Ok(file) => match String::from_utf8(file.bytes) {
                         Ok(text) => Ok(
@@ -353,6 +371,20 @@ impl Bridge {
             Authority::Goal(Box::new(broker)),
             false,
             &session_id,
+            Some(provider),
+            lifetime,
+        )
+    }
+    pub fn for_chat(
+        broker: crate::readonly_git::ChatReadBroker,
+        lifetime: Duration,
+    ) -> Result<Self> {
+        let id = broker.job_id().to_owned();
+        let provider = broker.provider().clone();
+        Self::start_bound(
+            Authority::Chat(Box::new(broker)),
+            false,
+            &id,
             Some(provider),
             lifetime,
         )

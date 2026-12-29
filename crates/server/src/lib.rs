@@ -25,6 +25,7 @@ use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
 
 mod catalog;
+mod chat;
 mod definitions;
 mod goals;
 mod settings;
@@ -416,6 +417,7 @@ fn base_router() -> Router<AppState> {
         .merge(definitions::routes())
         .merge(tasks::routes())
         .merge(goals::routes())
+        .merge(chat::routes())
         .route("/api/{*rest}", get(api_not_found).post(api_not_found))
         .layer(DefaultBodyLimit::max(256 * 1024))
 }
@@ -491,7 +493,12 @@ pub fn router_with_web(state: AppState, web: &std::path::Path, csp: HeaderValue)
         goals::detail,
         goals::revise,
         goals::approve,
-        goals::get_job
+        goals::get_job,
+        chat::list_sessions,
+        chat::create_session,
+        chat::list_messages,
+        chat::send_message,
+        chat::cancel
     ),
     components(schemas(
         HealthResponse,
