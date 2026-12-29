@@ -111,6 +111,14 @@ rejects("step identity immutable", "UPDATE step_runs SET runtime_identity_json=N
 rejects("step launch intent immutable", "UPDATE step_runs SET launch_intent=0 WHERE id='sr'")
 execute("UPDATE step_runs SET stopped_confirmed=1,status='FAILED' WHERE id='sr'")
 rejects("terminal real step cannot become success", "UPDATE step_runs SET status='PASSED' WHERE id='sr'")
+execute("INSERT INTO step_runs(id,execution_id,step_id,attempt,kind,status) VALUES ('checkstep','e','check',1,'check','RUNNING')")
+execute("UPDATE step_runs SET session_id='check-session' WHERE id='checkstep'")
+rejects("check reservation immutable","UPDATE step_runs SET session_id='foreign' WHERE id='checkstep'")
+rejects("check success requires sandbox evidence","UPDATE step_runs SET status='PASSED' WHERE id='checkstep'")
+rejects("ongoing check reservation prevents lock release","DELETE FROM repo_locks WHERE execution_id='e'")
+rejects("ongoing check reservation prevents execution stop","UPDATE executions SET stopped_confirmed=1 WHERE id='e'")
+execute("UPDATE step_runs SET status='FAILED' WHERE id='checkstep'")
+rejects("terminal check cannot become success","UPDATE step_runs SET status='PASSED' WHERE id='checkstep'")
 db.commit()
 assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 assert db.execute("PRAGMA integrity_check").fetchone()[0] == 'ok'

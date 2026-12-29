@@ -2732,3 +2732,239 @@ async fn supervised_agent_inert_process_has_no_model_success_and_preserves_ident
         0
     );
 }
+
+#[tokio::test]
+async fn supervised_workflow_check_requires_actual_success_and_stops_without_unlocking() {
+    use atm_infrastructure::step_runtime::AgentStepResult;
+    let f = Fixture::new().await;
+    let (c, step, _, _) = check_fixture(&f, "exit 7", 60).await;
+    let (a, b) = tokio::join!(
+        f.db.run_check_step(&c.id, &c.claim_token, &step),
+        f.db.run_check_step(&c.id, &c.claim_token, &step)
+    );
+    assert!(
+        matches!(
+            (&a, &b),
+            (Ok(AgentStepResult::Failed), Err(_)) | (Err(_), Ok(AgentStepResult::Failed))
+        ),
+        "{a:?} {b:?}"
+    );
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM step_runs WHERE status='FAILED' AND kind='check'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM sandbox_jobs WHERE status='FAILED' AND stopped_confirmed=1"
+        )
+        .await,
+        1
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+    assert!(
+        f.db.run_check_step(&c.id, &c.claim_token, &step)
+            .await
+            .is_err()
+    );
+    if std::env::var("ATM_TEST_DOCKER").as_deref() == Ok("1") {
+        assert_eq!(
+            count(
+                &f.db,
+                "SELECT count(*) FROM sandbox_jobs WHERE exit_code=7 AND stopped_confirmed=1"
+            )
+            .await,
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn supervised_workflow_check_pass_requires_real_container_evidence() {
+    use atm_infrastructure::step_runtime::AgentStepResult;
+    let f = Fixture::new().await;
+    let (c, step, _, _) = check_fixture(&f, "test -f ok", 60).await;
+    let result =
+        f.db.run_check_step(&c.id, &c.claim_token, &step)
+            .await
+            .unwrap();
+    if std::env::var("ATM_TEST_DOCKER").as_deref() == Ok("1") {
+        assert_eq!(result, AgentStepResult::Passed);
+        assert_eq!(count(&f.db,"SELECT count(*) FROM sandbox_jobs WHERE status='FINISHED' AND stopped_confirmed=1 AND exit_code=0 AND stdout_hash IS NOT NULL AND stderr_hash IS NOT NULL").await,1);
+    } else if result == AgentStepResult::Passed {
+        assert_eq!(count(&f.db,"SELECT count(*) FROM sandbox_jobs WHERE status='FINISHED' AND stopped_confirmed=1 AND exit_code=0").await,1);
+    } else {
+        assert_eq!(result, AgentStepResult::Failed);
+    }
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM executions WHERE status='COMPLETED'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+}
+
+#[tokio::test]
+async fn tester_broker_check_id_only_and_actual_result() {
+    use atm_application::{
+        catalog::{CheckInput, PatchRepository},
+        definitions::TESTER_POLICY,
+    };
+    use atm_infrastructure::{broker::BrokerError, pi_bridge::Bridge};
+    let f = Fixture::new().await;
+    let orig = f.db.get_repository(&f.repos[0]).await.unwrap().item;
+    let repo =
+        f.db.patch_repository(
+            &orig.id,
+            PatchRepository {
+                name: orig.name,
+                path: orig.canonical_path,
+                default_branch: orig.default_branch,
+                revision: orig.revision,
+                checks: vec![CheckInput {
+                    id: None,
+                    argv: vec!["sh".into(), "-c".into(), "test -f src/file".into()],
+                    cwd_relative: ".".into(),
+                    timeout_seconds: 10,
+                    expected_exit_code: 0,
+                    required: true,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    let id = repo.checks[0].id.clone();
+    let (c, step) = broker_fixture(&f, 0, TESTER_POLICY, ".").await;
+    let b =
+        f.db.open_tool_broker(&c.id, &c.claim_token, &step)
+            .await
+            .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    assert!(matches!(
+        b.run_check("sh -c true", deadline, None).await,
+        Err(BrokerError::ScopeDenied)
+    ));
+    assert!(matches!(
+        b.run_check(&atm_domain::Id::new().to_string(), deadline, None)
+            .await,
+        Err(BrokerError::ScopeDenied)
+    ));
+    let result = b.run_check(&id, deadline, None).await.unwrap();
+    assert!(result.stopped_confirmed);
+    if std::env::var("ATM_TEST_DOCKER").as_deref() == Ok("1") {
+        assert!(result.passed, "{result:?}");
+    }
+    if std::env::var("ATM_TEST_PI_SOCKET").as_deref() == Ok("1") {
+        let bridge = Bridge::for_execution(
+            b.clone(),
+            &atm_domain::Id::new().to_string(),
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+        assert_eq!(bridge.tool_names(), "atm_read,atm_list,atm_run_check");
+        bridge.verify_readable(&f.repos[0]).await.unwrap();
+        assert!(
+            bridge
+                .run_approved_check(&atm_domain::Id::new().to_string())
+                .await
+                .is_err()
+        );
+        let result = bridge.run_approved_check(&id).await.unwrap();
+        assert!(result.stopped_confirmed);
+        if std::env::var("ATM_TEST_DOCKER").as_deref() == Ok("1") {
+            assert!(result.passed, "{result:?}");
+        }
+        bridge.revoke().await.unwrap();
+        assert_eq!(count(&f.db, "SELECT count(*) FROM sandbox_jobs").await, 2);
+    }
+    let (dev, dev_step) = broker_fixture(&f, 1, DEVELOPER_POLICY, ".").await;
+    let dev_b =
+        f.db.open_tool_broker(&dev.id, &dev.claim_token, &dev_step)
+            .await
+            .unwrap();
+    assert!(matches!(
+        dev_b.run_check(&id, deadline, None).await,
+        Err(BrokerError::ScopeDenied)
+    ));
+    if std::env::var("ATM_TEST_PI_SOCKET").as_deref() == Ok("1") {
+        let bridge = Bridge::for_execution(
+            dev_b,
+            &atm_domain::Id::new().to_string(),
+            std::time::Duration::from_secs(30),
+        )
+        .unwrap();
+        assert!(!bridge.tool_names().contains("atm_run_check"));
+        assert!(bridge.run_approved_check(&id).await.is_err());
+        bridge.revoke().await.unwrap();
+    }
+    assert_eq!(
+        count(&f.db, "SELECT count(*) FROM sandbox_jobs").await,
+        if std::env::var("ATM_TEST_PI_SOCKET").as_deref() == Ok("1") {
+            2
+        } else {
+            1
+        }
+    );
+}
+
+#[tokio::test]
+async fn supervised_workflow_check_stop_cancels_owned_container() {
+    if std::env::var("ATM_TEST_DOCKER").as_deref() != Ok("1") {
+        return;
+    }
+    use atm_infrastructure::step_runtime::AgentStepResult;
+    let f = Fixture::new().await;
+    let (c, step, _, _) = check_fixture(&f, "sleep 60", 90).await;
+    let db = f.db.clone();
+    let eid = c.id.clone();
+    let claim = c.claim_token.clone();
+    let sid = step.clone();
+    let worker = tokio::spawn(async move { db.run_check_step(&eid, &claim, &sid).await });
+    let mut running = false;
+    for _ in 0..400 {
+        if count(
+            &f.db,
+            "SELECT count(*) FROM sandbox_jobs WHERE status='RUNNING'",
+        )
+        .await
+            == 1
+        {
+            running = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(running, "actual owned container didn't start");
+    // Trusted coordinator request transition, not a simulated container result.
+    {
+        let _gate = f.db.exclusive_tool_gate().await;
+        let mut tx = f.db.begin().await.unwrap();
+        sqlx::query("UPDATE executions SET status='STOPPING' WHERE id=? AND claim_token=?")
+            .bind(&c.id)
+            .bind(&c.claim_token)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE tasks SET status='STOPPING' WHERE id=?")
+            .bind(&c.task_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(result, AgentStepResult::Cancelled);
+    assert_eq!(count(&f.db,"SELECT count(*) FROM sandbox_jobs WHERE cancel_requested=1 AND stopped_confirmed=1 AND status='FAILED'").await,1);
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+}

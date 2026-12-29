@@ -181,7 +181,9 @@ impl Database {
         }
         let input = json!({"approvedGoal":ctx.envelope.goal,"instructions":ctx.envelope.instructions,"repositories":repos,
             "agentGuidance":ctx.agent.system_prompt,"trustedSkillGuidance":skills,"stepId":ctx.step.id});
-        let role = if write {
+        let role = if ctx.agent.tool_policy_id == TESTER_POLICY {
+            "Run approved check IDs with atm_run_check; only actual recorded check results count. Never use a shell tool."
+        } else if write {
             "Implement the approved work only with the scoped typed file tools. Use expected file hashes for changes."
         } else {
             "Read only the approved candidate with the scoped file tools; do not modify files."
@@ -204,8 +206,19 @@ impl Database {
     ) -> Result<AgentStepResult> {
         let ctx = self.reserve_agent_step(execution, claim, step).await?;
         let (run, drained) = self.execute_agent(execution, claim, step, &ctx).await;
+        let tester_verified =
+            if ctx.agent.tool_policy_id == TESTER_POLICY && run.outcome.is_ok() && drained {
+                self.tester_checks_verified(execution, claim, step, &ctx.envelope)
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            };
         let code = match run.outcome {
             Ok(ref text) if text.len() > 128 * 1024 => Some("AGENT_OUTPUT_LIMIT"),
+            Ok(_) if ctx.agent.tool_policy_id == TESTER_POLICY && !tester_verified => {
+                Some("TESTER_CHECK_EVIDENCE_REQUIRED")
+            }
             Ok(_) if ctx.agent.tool_policy_id == REVIEWER_POLICY => {
                 Some("REVIEW_EVIDENCE_REQUIRED")
             }
@@ -235,9 +248,6 @@ impl Database {
         let Some(bundle) = self.pi_runtime.get() else {
             return fail("AGENT_RUNTIME_UNAVAILABLE");
         };
-        if ctx.agent.tool_policy_id == TESTER_POLICY {
-            return fail("AGENT_CHECK_TOOL_UNAVAILABLE");
-        }
         let Ok(general) = self.general_settings().await else {
             return fail("AGENT_SETTINGS_UNAVAILABLE");
         };
@@ -311,6 +321,43 @@ impl Database {
         let drained = bridge.revoke().await.is_ok();
         (run, drained)
     }
+    async fn tester_checks_verified(
+        &self,
+        execution: &str,
+        claim: &str,
+        step: &str,
+        envelope: &GoalEnvelope,
+    ) -> Result<bool> {
+        let rows=sqlx::query("SELECT check_id,status,stopped_confirmed,exit_code,truncated,stdout_hash,stderr_hash,error_code FROM sandbox_jobs WHERE execution_id=? AND claim_token=? AND step_run_id=?")
+            .bind(execution).bind(claim).bind(step).fetch_all(self.pool()).await?;
+        let mut verified = std::collections::HashSet::new();
+        for row in rows {
+            let id: String = row.try_get("check_id")?;
+            if row.try_get::<String, _>("status")? != "FINISHED"
+                || row.try_get::<i64, _>("stopped_confirmed")? != 1
+                || row.try_get::<Option<i32>, _>("exit_code")? != Some(0)
+                || row.try_get::<i64, _>("truncated")? != 0
+                || row.try_get::<Option<String>, _>("stdout_hash")?.is_none()
+                || row.try_get::<Option<String>, _>("stderr_hash")?.is_none()
+                || row.try_get::<Option<String>, _>("error_code")?.is_some()
+                || !envelope
+                    .repositories
+                    .iter()
+                    .flat_map(|r| &r.checks)
+                    .any(|c| c.id == id)
+            {
+                return Ok(false);
+            }
+            verified.insert(id);
+        }
+        Ok(!verified.is_empty()
+            && envelope
+                .repositories
+                .iter()
+                .flat_map(|r| &r.checks)
+                .filter(|c| c.required)
+                .all(|c| verified.contains(&c.id)))
+    }
     async fn finish_agent_step(
         &self,
         execution: &str,
@@ -322,13 +369,14 @@ impl Database {
     ) -> Result<AgentStepResult> {
         let _gate = self.exclusive_tool_gate().await;
         let mut tx = self.begin().await?;
-        let row = sqlx::query("SELECT e.task_id,e.status,e.revision,s.launch_intent,s.runtime_identity_json FROM executions e JOIN step_runs s ON s.execution_id=e.id WHERE e.id=? AND e.claim_token=? AND s.id=? AND s.session_id=? AND s.runtime_kind='pi' AND s.status='RUNNING' AND e.status IN ('RUNNING','FIXING','STOPPING')")
+        let row = sqlx::query("SELECT e.task_id,e.status,e.revision,s.launch_intent,s.runtime_identity_json FROM executions e JOIN step_runs s ON s.execution_id=e.id WHERE e.id=? AND e.claim_token=? AND s.id=? AND s.session_id=? AND s.runtime_kind='pi' AND s.status='RUNNING' AND e.status IN ('RUNNING','FIXING','STOPPING','INTERRUPTED')")
             .bind(execution).bind(claim).bind(step).bind(session).fetch_optional(&mut *tx).await?.ok_or(CatalogError::InUse)?;
         let task: String = row.try_get("task_id")?;
         let status: String = row.try_get("status")?;
         let revision: i64 = row.try_get("revision")?;
         let now = catalog::now();
-        if !stopped {
+        let unknown:i64=sqlx::query_scalar("SELECT count(*) FROM sandbox_jobs WHERE execution_id=? AND step_run_id=? AND (stopped_confirmed=0 OR status IN ('PREPARING','SNAPSHOT_READY','CREATING','CREATED','RUNNING','INTERRUPTED'))").bind(execution).bind(step).fetch_one(&mut *tx).await?;
+        if !stopped || unknown > 0 || status == "INTERRUPTED" {
             sqlx::query("UPDATE executions SET status='INTERRUPTED',failure_reason='AGENT_STOP_UNCONFIRMED',revision=revision+1,updated_at=? WHERE id=? AND claim_token=?")
                 .bind(&now).bind(execution).bind(claim).execute(&mut *tx).await?;
             sqlx::query(

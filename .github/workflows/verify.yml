@@ -95,8 +95,10 @@ jobs:
           cargo test --locked -p atm-infrastructure --test scheduler goal_bridge_production_requires_live_readonly_job -- --nocapture
           cargo test --locked -p atm-infrastructure --test scheduler chat_bridge_production_live_read_only_job -- --nocapture
           cargo test --locked -p atm-infrastructure --test scheduler supervised_agent_inert_process_has_no_model_success_and_preserves_identity -- --nocapture
+          cargo test --locked -p atm-infrastructure --test scheduler tester_broker_check_id_only_and_actual_result -- --nocapture
           python3 runtime/pi/test_launcher.py --bridge
           python3 runtime/pi/test_launcher.py --bridge-unavailable
+          python3 runtime/pi/test_launcher.py --tester-unavailable
       - name: Build Next static export and serve via Rust
         working-directory: spikes/m0
         run: |
@@ -110,7 +112,11 @@ jobs:
         if: runner.os == 'Linux'
         env:
           ATM_TEST_DOCKER: '1'
-        run: cargo test --locked -p atm-infrastructure --test scheduler docker_production_ -- --nocapture
+          ATM_TEST_PI_SOCKET: '1'
+        run: |
+          cargo test --locked -p atm-infrastructure --test scheduler docker_production_ -- --nocapture
+          cargo test --locked -p atm-infrastructure --test scheduler supervised_workflow_check_ -- --nocapture
+          cargo test --locked -p atm-infrastructure --test scheduler tester_broker_check_id_only_and_actual_result -- --nocapture
   web-and-e2e:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

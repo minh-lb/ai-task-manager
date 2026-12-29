@@ -12,7 +12,7 @@ const Hash = Type.String({ pattern: "^[a-f0-9]{64}$" });
 const fields = { repo: Repo, path: Path };
 const codes = new Set(["INVALID_REQUEST","SCOPE_DENIED","CONTENT_CONFLICT","LIMIT_EXCEEDED","BROKER_UNAVAILABLE","NON_TEXT_FILE"]);
 
-function call(socketPath: string, token: string, request: unknown): Promise<unknown> {
+function call(socketPath: string, token: string, request: unknown, limitMs: number): Promise<unknown> {
   const frame = Buffer.from(JSON.stringify({ token, request }) + "\n", "utf8");
   if (frame.length > MAX_FRAME) return Promise.reject(new Error("LIMIT_EXCEEDED"));
   return new Promise((resolve, reject) => {
@@ -22,7 +22,7 @@ function call(socketPath: string, token: string, request: unknown): Promise<unkn
     let done = false;
     // A disconnected tool is not proof a mutation stopped. The manager drains
     // the accepted operation and fences the execution before releasing locks.
-    const timer = setTimeout(() => finish(new Error("BROKER_UNAVAILABLE")), 120_000);
+    const timer = setTimeout(() => finish(new Error("BROKER_UNAVAILABLE")), limitMs);
     function finish(error?: Error, result?: unknown) {
       if (done) return;
       done = true;
@@ -60,15 +60,15 @@ export default function (pi: ExtensionAPI) {
   const path = process.env.ATM_BRIDGE_SOCKET;
   const token = process.env.ATM_BRIDGE_TOKEN;
   const mode = process.env.ATM_BRIDGE_MODE;
-  if (!path || !token || !["reader","developer"].includes(mode ?? "")) throw new Error("BROKER_UNAVAILABLE");
+  if (!path || !token || !["reader","developer","tester"].includes(mode ?? "")) throw new Error("BROKER_UNAVAILABLE");
   // Capture trusted values, then remove from the JS environment. They never
   // enter the registered tool schemas, result, model prompt, or container.
   delete process.env.ATM_BRIDGE_SOCKET;
   delete process.env.ATM_BRIDGE_TOKEN;
   delete process.env.ATM_BRIDGE_MODE;
-  async function execute(request: unknown) {
+  async function execute(request: unknown, limitMs = 120_000) {
     try {
-      const result = await call(path!, token!, request);
+      const result = await call(path!, token!, request, limitMs);
       return { content: [{ type: "text" as const, text: JSON.stringify(result) }], details: {} };
     } catch (err) {
       const code = err instanceof Error && codes.has(err.message) ? err.message : "BROKER_UNAVAILABLE";
@@ -85,6 +85,13 @@ export default function (pi: ExtensionAPI) {
     parameters:Type.Object(fields,{additionalProperties:false}),
     async execute(_id, p) { return execute({op:"list",repo:p.repo,path:p.path}); }
   });
+  if (mode === "tester") {
+    pi.registerTool({
+      name:"atm_run_check",label:"Run approved check",description:"Run a check ID from the approved Goal in the isolated read-only sandbox. Returns actual result metadata only.",
+      parameters:Type.Object({checkId:Repo},{additionalProperties:false}),
+      async execute(_id,p){return execute({op:"run_check",check_id:p.checkId},7_300_000);}
+    });
+  }
   if (mode !== "developer") return;
   pi.registerTool({
     name:"atm_write",label:"Write approved file",description:"Replace UTF-8 text only if expected SHA-256 matches; use absent for a new file.",

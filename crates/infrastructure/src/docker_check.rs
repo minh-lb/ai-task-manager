@@ -29,8 +29,8 @@ pub const IMAGE: &str =
     "alpine:3.23.2@sha256:865b95f46d98cf867a156fe4a135ad3fe50d2056aa3f25ed31662dff6da4eb62";
 const MAX_LOG: usize = 1024 * 1024;
 type Result<T> = std::result::Result<T, BrokerError>;
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CheckResult {
     pub job_id: String,
     pub status: String,
