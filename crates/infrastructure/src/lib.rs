@@ -123,6 +123,7 @@ impl Database {
         let secrets = secrets::SecretStore::open(dir)?;
         let db = Self { pool, secrets };
         db.initialize_settings().await?;
+        db.initialize_policies().await?;
         db.reconcile_secrets().await?;
         Ok(db)
     }
@@ -222,3 +223,5 @@ pub mod git;
 
 mod secrets;
 pub mod settings;
+
+pub mod definitions;
