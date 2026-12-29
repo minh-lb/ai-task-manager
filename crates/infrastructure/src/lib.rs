@@ -266,3 +266,5 @@ pub mod sandbox;
 pub mod scheduler;
 pub mod workspace;
 mod workspace_git;
+
+pub mod pi_rpc;

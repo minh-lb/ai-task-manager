@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -84,7 +85,8 @@ def run():
                    "--no-builtin-tools","--no-extensions","--no-mcp","--no-skills",
                    "--no-prompt-templates","--no-themes","--no-context-files",
                    "--extension",str(ROOT/"bridge.ts"),"--tools","atm_fixture"]
-            subprocess.run([str(RUST),"rpc",str(PI),*flags],cwd=cwd,env=env,check=True,timeout=80)
+            command = [str(RUST), "rpc"] if len(sys.argv) == 1 else [str(Path(sys.argv[1]).resolve())]
+            subprocess.run([*command,str(PI),*flags],cwd=cwd,env=env,check=True,timeout=80)
             assert not injected.exists(), "auto-discovered extension executed"
             assert not failures, failures
             assert seen == ["prompt","prompt","abort"], seen

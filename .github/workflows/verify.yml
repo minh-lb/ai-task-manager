@@ -62,6 +62,10 @@ jobs:
       - name: Exercise real Pi RPC against local fixture
         working-directory: spikes/m0
         run: python3 smoke_rpc.py
+      - name: Verify production Pi transport with the real pinned CLI
+        run: |
+          cargo build --locked -p atm-infrastructure --example pi_rpc_fixture
+          python3 spikes/m0/smoke_rpc.py target/debug/examples/pi_rpc_fixture
       - name: Build Next static export and serve via Rust
         working-directory: spikes/m0
         run: |
