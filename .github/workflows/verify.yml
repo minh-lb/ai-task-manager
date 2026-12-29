@@ -1,0 +1,76 @@
+name: Verify code
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.101.0 --profile minimal --component clippy,rustfmt
+      - name: Validate schema migration
+        run: cmp docs/contracts/schema.sql migrations/0001_baseline.sql
+      - name: Format, lint and test Rust
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+          cargo test --workspace --locked
+      - name: Build Rust and check generated API contract
+        run: |
+          cargo build --workspace --locked
+          cargo run --quiet --locked -p atm-server -- --openapi > "${RUNNER_TEMP}/atm-openapi.json"
+          cmp docs/contracts/openapi.json "${RUNNER_TEMP}/atm-openapi.json"
+  web-and-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.24.0'
+      - name: Install locked frontend dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Verify generated TypeScript API
+        run: |
+          npm run generate:api
+          git diff --exit-code -- apps/web/src/lib/api.generated.ts
+      - name: Lint, typecheck, unit test and build
+        run: |
+          npm run lint
+          npm run typecheck
+          npm test
+          npm run build
+      - name: Build actual backend for browser test
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal
+          cargo build --locked -p atm-server
+      - name: Install Chromium
+        run: |
+          # Only retry the browser download, never the assertions.
+          if ! npx playwright install --with-deps chromium --only-shell; then
+            npx playwright install-deps chromium
+            curl --fail --location --retry 3 --max-time 180 https://storage.googleapis.com/chrome-for-testing-public/161.0.8219.4/linux64/chrome-headless-shell-linux64.zip -o "$RUNNER_TEMP/chrome.zip"
+            unzip -q "$RUNNER_TEMP/chrome.zip" -d "$RUNNER_TEMP/atm-chrome"
+            shell="$RUNNER_TEMP/atm-chrome/chrome-headless-shell-linux64/chrome-headless-shell"
+            "$shell" --version | grep -F '161.0.8219.4'
+            echo "ATM_CHROMIUM_PATH=$shell" >> "$GITHUB_ENV"
+          fi
+      - name: Browser E2E with real backend
+        run: npm run test:e2e
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: success()
+        with:
+          name: foundation-e2e
+          path: artifacts/m1-session.png
+          if-no-files-found: error

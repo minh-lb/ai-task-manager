@@ -1,0 +1,269 @@
+-- AI Task Manager design contract, revision 0.2 (not yet a production migration).
+-- Execute foreign_keys on each connection; configure WAL / busy_timeout / durability in server startup.
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE projects (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE CHECK(length(trim(name)) > 0),
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0),
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, archived_at TEXT
+);
+CREATE TABLE repositories (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
+  name TEXT NOT NULL, canonical_path TEXT NOT NULL, common_dir_key TEXT NOT NULL,
+  default_branch TEXT NOT NULL, checks_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(checks_json)),
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0),
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, archived_at TEXT,
+  UNIQUE(project_id,canonical_path), UNIQUE(project_id,id)
+);
+CREATE INDEX repo_physical_idx ON repositories(common_dir_key);
+CREATE TABLE providers (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, config_json TEXT NOT NULL CHECK(json_valid(config_json)),
+  credential_ref TEXT, revision INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, archived_at TEXT
+);
+-- Provider credential_ref is an opaque keyring identifier, never an API key.
+CREATE TABLE tool_policies (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, policy_json TEXT NOT NULL CHECK(json_valid(policy_json)),
+  content_hash TEXT NOT NULL CHECK(length(content_hash)=64), created_at TEXT NOT NULL
+);
+CREATE TABLE skill_versions (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, version INTEGER NOT NULL CHECK(version>0),
+  trusted_content_ref TEXT NOT NULL, content_hash TEXT NOT NULL CHECK(length(content_hash)=64),
+  created_at TEXT NOT NULL, UNIQUE(name,version)
+);
+CREATE TABLE agents (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, revision INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, archived_at TEXT);
+CREATE TABLE agent_versions (
+  id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(id),
+  version INTEGER NOT NULL CHECK(version>0), config_json TEXT NOT NULL CHECK(json_valid(config_json)),
+  content_hash TEXT NOT NULL CHECK(length(content_hash)=64), created_at TEXT NOT NULL,
+  UNIQUE(agent_id,version)
+);
+CREATE TABLE workflows (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, revision INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, archived_at TEXT);
+CREATE TABLE workflow_versions (
+  id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL REFERENCES workflows(id),
+  version INTEGER NOT NULL CHECK(version>0), spec_json TEXT NOT NULL CHECK(json_valid(spec_json)),
+  content_hash TEXT NOT NULL CHECK(length(content_hash)=64), created_at TEXT NOT NULL,
+  UNIQUE(workflow_id,version)
+);
+
+CREATE TABLE tasks (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
+  title TEXT NOT NULL CHECK(length(trim(title)) BETWEEN 1 AND 200), instructions TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK(mode IN ('single_agent','workflow')),
+  agent_version_id TEXT REFERENCES agent_versions(id), workflow_version_id TEXT REFERENCES workflow_versions(id),
+  priority TEXT NOT NULL DEFAULT 'normal' CHECK(priority IN ('low','normal','high')),
+  start_mode TEXT NOT NULL DEFAULT 'manual' CHECK(start_mode IN ('manual','auto')),
+  status TEXT NOT NULL CHECK(status IN ('DRAFT','GENERATING_GOAL','AWAITING_APPROVAL','QUEUED','RUNNING',
+    'VERIFYING','FIXING','AWAITING_ACCEPTANCE','BLOCKED','STOPPING','STOPPED','INTERRUPTED','COMPLETED','FAILED')),
+  current_goal_id TEXT, effective_goal_id TEXT,
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0),
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  UNIQUE(project_id,id),
+  CHECK((mode='single_agent' AND agent_version_id IS NOT NULL AND workflow_version_id IS NULL)
+     OR (mode='workflow' AND workflow_version_id IS NOT NULL AND agent_version_id IS NULL)),
+  FOREIGN KEY(id,current_goal_id) REFERENCES goal_versions(task_id,id) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY(id,effective_goal_id) REFERENCES goal_approvals(task_id,goal_id) DEFERRABLE INITIALLY DEFERRED
+);
+CREATE INDEX task_list_idx ON tasks(updated_at DESC,id);
+CREATE INDEX task_project_status_idx ON tasks(project_id,status,updated_at DESC,id);
+CREATE TABLE task_repositories (
+  task_id TEXT NOT NULL, project_id TEXT NOT NULL, repository_id TEXT NOT NULL,
+  PRIMARY KEY(task_id,repository_id),
+  FOREIGN KEY(project_id,task_id) REFERENCES tasks(project_id,id),
+  FOREIGN KEY(project_id,repository_id) REFERENCES repositories(project_id,id)
+);
+CREATE TABLE goal_versions (
+  id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
+  version INTEGER NOT NULL CHECK(version>0),
+  content_json TEXT NOT NULL CHECK(json_valid(content_json)),  -- Goal + approved execution/check/scope material
+  content_hash TEXT NOT NULL CHECK(length(content_hash)=64),
+  revision_request TEXT, created_at TEXT NOT NULL,
+  UNIQUE(task_id,version), UNIQUE(task_id,id), UNIQUE(task_id,id,content_hash)
+);
+CREATE TABLE goal_criteria (
+  goal_id TEXT NOT NULL REFERENCES goal_versions(id), criterion_id TEXT NOT NULL,
+  method TEXT NOT NULL CHECK(method IN ('command','diff','review','manual')),
+  description TEXT NOT NULL, expected TEXT NOT NULL, required INTEGER NOT NULL CHECK(required IN (0,1)),
+  check_ids_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(check_ids_json)),
+  PRIMARY KEY(goal_id,criterion_id)
+);
+CREATE TABLE goal_approvals (
+  task_id TEXT NOT NULL, goal_id TEXT NOT NULL UNIQUE, content_hash TEXT NOT NULL,
+  actor TEXT NOT NULL CHECK(actor='operator'), approved_at TEXT NOT NULL,
+  PRIMARY KEY(task_id,goal_id), UNIQUE(task_id,goal_id,content_hash),
+  FOREIGN KEY(task_id,goal_id,content_hash) REFERENCES goal_versions(task_id,id,content_hash)
+);
+CREATE TABLE queue_entries (
+  task_id TEXT PRIMARY KEY REFERENCES tasks(id), goal_id TEXT NOT NULL, goal_hash TEXT NOT NULL,
+  enabled INTEGER NOT NULL CHECK(enabled IN (0,1)), priority INTEGER NOT NULL CHECK(priority BETWEEN 0 AND 2),
+  enqueued_at TEXT NOT NULL, not_before TEXT NOT NULL, blocked_reason TEXT,
+  FOREIGN KEY(task_id,goal_id,goal_hash) REFERENCES goal_approvals(task_id,goal_id,content_hash)
+);
+CREATE INDEX queue_claim_idx ON queue_entries(enabled,priority DESC,not_before,enqueued_at,task_id);
+
+CREATE TABLE executions (
+  id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
+  goal_id TEXT NOT NULL, goal_hash TEXT NOT NULL, run_number INTEGER NOT NULL CHECK(run_number>0),
+  snapshot_json TEXT NOT NULL CHECK(json_valid(snapshot_json)),
+  status TEXT NOT NULL CHECK(status IN ('PREPARING','RUNNING','VERIFYING','FIXING','AWAITING_ACCEPTANCE',
+    'BLOCKED','STOPPING','STOPPED','INTERRUPTED','COMPLETED','FAILED')),
+  runner_id TEXT, claim_token TEXT NOT NULL UNIQUE, runner_identity_json TEXT CHECK(runner_identity_json IS NULL OR json_valid(runner_identity_json)),
+  heartbeat_at TEXT, stopped_confirmed INTEGER NOT NULL DEFAULT 0 CHECK(stopped_confirmed IN (0,1)),
+  fix_rounds INTEGER NOT NULL DEFAULT 0 CHECK(fix_rounds>=0), workspace_digest TEXT, candidate_digest TEXT, failure_reason TEXT,
+  pending_repair_json TEXT CHECK(pending_repair_json IS NULL OR json_valid(pending_repair_json)),
+  revision INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT,
+  UNIQUE(task_id,run_number), UNIQUE(id,goal_id), UNIQUE(id,goal_id,goal_hash), UNIQUE(id,goal_hash), UNIQUE(id,claim_token),
+  FOREIGN KEY(task_id,goal_id,goal_hash) REFERENCES goal_approvals(task_id,goal_id,content_hash),
+  CHECK(status NOT IN ('COMPLETED','STOPPED','FAILED') OR stopped_confirmed=1)
+);
+CREATE UNIQUE INDEX task_one_active_execution ON executions(task_id)
+  WHERE status IN ('PREPARING','RUNNING','VERIFYING','FIXING','AWAITING_ACCEPTANCE','BLOCKED','STOPPING','INTERRUPTED');
+CREATE INDEX execution_capacity_idx ON executions(status);
+CREATE TABLE repo_locks (
+  common_dir_key TEXT PRIMARY KEY, execution_id TEXT NOT NULL REFERENCES executions(id),
+  claim_token TEXT NOT NULL, acquired_at TEXT NOT NULL, heartbeat_at TEXT,
+  FOREIGN KEY(execution_id,claim_token) REFERENCES executions(id,claim_token)
+);
+CREATE TABLE execution_repositories (
+  execution_id TEXT NOT NULL REFERENCES executions(id), repository_id TEXT NOT NULL REFERENCES repositories(id),
+  canonical_path TEXT NOT NULL, common_dir_key TEXT NOT NULL, source_branch TEXT NOT NULL,
+  base_commit TEXT NOT NULL, working_branch TEXT NOT NULL, workspace_path TEXT NOT NULL UNIQUE,
+  provisioning_status TEXT NOT NULL CHECK(provisioning_status IN ('PENDING','CREATED','FAILED','CLEANUP_NEEDED','REMOVED')),
+  result_commit TEXT, diff_digest TEXT, PRIMARY KEY(execution_id,repository_id)
+);
+CREATE TABLE step_runs (
+  id TEXT PRIMARY KEY, execution_id TEXT NOT NULL REFERENCES executions(id),
+  step_id TEXT NOT NULL, attempt INTEGER NOT NULL CHECK(attempt>0), fix_round INTEGER NOT NULL DEFAULT 0 CHECK(fix_round>=0),
+  kind TEXT NOT NULL CHECK(kind IN ('agent','check','verify_goal','repair')),
+  agent_version_id TEXT REFERENCES agent_versions(id),
+  status TEXT NOT NULL CHECK(status IN ('PENDING','RUNNING','PASSED','FAILED','BLOCKED','CANCELLED','SKIPPED')),
+  session_id TEXT, runtime_identity_json TEXT CHECK(runtime_identity_json IS NULL OR json_valid(runtime_identity_json)),
+  started_at TEXT, finished_at TEXT, exit_code INTEGER, failure_reason TEXT,
+  UNIQUE(execution_id,step_id,fix_round,attempt), UNIQUE(execution_id,id)
+);
+CREATE TABLE log_chunks (
+  execution_id TEXT NOT NULL REFERENCES executions(id), sequence INTEGER NOT NULL,
+  step_run_id TEXT, relative_path TEXT NOT NULL, sha256 TEXT NOT NULL CHECK(length(sha256)=64),
+  byte_size INTEGER NOT NULL CHECK(byte_size>=0), created_at TEXT NOT NULL,
+  PRIMARY KEY(execution_id,sequence), UNIQUE(execution_id,relative_path),
+  FOREIGN KEY(execution_id,step_run_id) REFERENCES step_runs(execution_id,id)
+);
+CREATE TABLE artifacts (
+  id TEXT PRIMARY KEY, execution_id TEXT NOT NULL REFERENCES executions(id),
+  relative_path TEXT NOT NULL, sha256 TEXT NOT NULL CHECK(length(sha256)=64),
+  byte_size INTEGER NOT NULL CHECK(byte_size>=0), media_type TEXT NOT NULL, created_at TEXT NOT NULL,
+  UNIQUE(execution_id,relative_path), UNIQUE(execution_id,id)
+);
+CREATE TABLE evidence (
+  id TEXT PRIMARY KEY, execution_id TEXT NOT NULL, step_run_id TEXT NOT NULL,
+  goal_id TEXT NOT NULL, goal_hash TEXT NOT NULL, workspace_digest TEXT NOT NULL,
+  artifact_id TEXT NOT NULL,
+  type TEXT NOT NULL CHECK(type IN ('command','diff','review','manual')),
+  result TEXT NOT NULL CHECK(result IN ('pass','fail','blocked')),
+  source TEXT NOT NULL, metadata_json TEXT NOT NULL CHECK(json_valid(metadata_json)), created_at TEXT NOT NULL,
+  UNIQUE(goal_id,id),
+  FOREIGN KEY(execution_id,step_run_id) REFERENCES step_runs(execution_id,id),
+  FOREIGN KEY(execution_id,artifact_id) REFERENCES artifacts(execution_id,id),
+  FOREIGN KEY(execution_id,goal_id,goal_hash) REFERENCES executions(id,goal_id,goal_hash)
+);
+CREATE TABLE criterion_evidence (
+  goal_id TEXT NOT NULL, criterion_id TEXT NOT NULL, evidence_id TEXT NOT NULL,
+  PRIMARY KEY(goal_id,criterion_id,evidence_id),
+  FOREIGN KEY(goal_id,criterion_id) REFERENCES goal_criteria(goal_id,criterion_id),
+  FOREIGN KEY(goal_id,evidence_id) REFERENCES evidence(goal_id,id)
+);
+CREATE TABLE manual_acceptances (
+  id TEXT PRIMARY KEY, execution_id TEXT NOT NULL REFERENCES executions(id),
+  goal_hash TEXT NOT NULL, evidence_digest TEXT NOT NULL, decision TEXT NOT NULL CHECK(decision IN ('accept','reject')),
+  reason TEXT, actor TEXT NOT NULL CHECK(actor='operator'), created_at TEXT NOT NULL,
+  CHECK(decision!='reject' OR length(trim(coalesce(reason,'')))>0),
+  FOREIGN KEY(execution_id,goal_hash) REFERENCES executions(id,goal_hash)
+);
+CREATE TABLE jobs (
+  id TEXT PRIMARY KEY, task_id TEXT REFERENCES tasks(id), chat_session_id TEXT REFERENCES chat_sessions(id),
+  kind TEXT NOT NULL CHECK(kind IN ('goal_generate','goal_revise','chat')),
+  status TEXT NOT NULL CHECK(status IN ('QUEUED','RUNNING','SUCCEEDED','FAILED','CANCELLED','INTERRUPTED')),
+  request_json TEXT NOT NULL CHECK(json_valid(request_json)), result_json TEXT CHECK(result_json IS NULL OR json_valid(result_json)),
+  error_code TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  CHECK((kind='chat' AND chat_session_id IS NOT NULL AND task_id IS NULL)
+     OR (kind!='chat' AND task_id IS NOT NULL AND chat_session_id IS NULL))
+);
+CREATE UNIQUE INDEX one_active_goal_job ON jobs(task_id)
+  WHERE kind IN ('goal_generate','goal_revise') AND status IN ('QUEUED','RUNNING');
+CREATE UNIQUE INDEX one_active_chat_job ON jobs(chat_session_id)
+  WHERE kind='chat' AND status IN ('QUEUED','RUNNING');
+CREATE TABLE chat_sessions (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
+  agent_version_id TEXT NOT NULL REFERENCES agent_versions(id),
+  selected_repos_json TEXT NOT NULL CHECK(json_valid(selected_repos_json)), created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE chat_messages (
+  id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES chat_sessions(id),
+  sequence INTEGER NOT NULL, role TEXT NOT NULL CHECK(role IN ('user','assistant','system')),
+  content TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(session_id,sequence)
+);
+CREATE TABLE settings (
+  key TEXT PRIMARY KEY, value_json TEXT NOT NULL CHECK(json_valid(value_json)),
+  revision INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL
+);
+-- Secret store external; only nonsecret references/configured flags in settings.
+CREATE TABLE audit_events (
+  id TEXT PRIMARY KEY, actor TEXT NOT NULL, event_type TEXT NOT NULL, entity_id TEXT NOT NULL,
+  correlation_id TEXT NOT NULL, payload_json TEXT NOT NULL CHECK(json_valid(payload_json)), created_at TEXT NOT NULL
+);
+CREATE TABLE events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE,
+  type TEXT NOT NULL, entity_id TEXT NOT NULL, task_id TEXT REFERENCES tasks(id),
+  execution_id TEXT REFERENCES executions(id), step_run_id TEXT REFERENCES step_runs(id),
+  revision INTEGER, payload_json TEXT NOT NULL CHECK(json_valid(payload_json)), created_at TEXT NOT NULL
+);
+CREATE INDEX events_task_idx ON events(task_id,seq);
+CREATE TABLE idempotency_keys (
+  operation TEXT NOT NULL, key TEXT NOT NULL, request_hash TEXT NOT NULL,
+  response_status INTEGER NOT NULL, response_json TEXT NOT NULL CHECK(json_valid(response_json)), created_at TEXT NOT NULL,
+  PRIMARY KEY(operation,key)
+);
+
+-- Immutable version records. Authorization/complete predicate/queue eligibility still application-level.
+CREATE TRIGGER goal_version_no_update BEFORE UPDATE ON goal_versions BEGIN SELECT RAISE(ABORT,'goal version immutable'); END;
+CREATE TRIGGER goal_version_no_delete BEFORE DELETE ON goal_versions BEGIN SELECT RAISE(ABORT,'goal history immutable'); END;
+CREATE TRIGGER goal_approval_no_update BEFORE UPDATE ON goal_approvals BEGIN SELECT RAISE(ABORT,'approval immutable'); END;
+CREATE TRIGGER goal_approval_no_delete BEFORE DELETE ON goal_approvals BEGIN SELECT RAISE(ABORT,'approval immutable'); END;
+CREATE TRIGGER agent_version_no_update BEFORE UPDATE ON agent_versions BEGIN SELECT RAISE(ABORT,'agent version immutable'); END;
+CREATE TRIGGER workflow_version_no_update BEFORE UPDATE ON workflow_versions BEGIN SELECT RAISE(ABORT,'workflow version immutable'); END;
+CREATE TRIGGER queue_requires_current_approval BEFORE INSERT ON queue_entries
+WHEN NOT EXISTS(SELECT 1 FROM tasks t WHERE t.id=NEW.task_id AND t.status='QUEUED'
+  AND t.current_goal_id=NEW.goal_id AND t.effective_goal_id=NEW.goal_id)
+BEGIN SELECT RAISE(ABORT,'queue requires current approval'); END;
+CREATE TRIGGER execution_requires_current_approval BEFORE INSERT ON executions
+WHEN NOT EXISTS(SELECT 1 FROM tasks t WHERE t.id=NEW.task_id AND t.status='QUEUED'
+  AND t.current_goal_id=NEW.goal_id AND t.effective_goal_id=NEW.goal_id)
+BEGIN SELECT RAISE(ABORT,'execution requires current approval'); END;
+CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit_events BEGIN SELECT RAISE(ABORT,'audit immutable'); END;
+CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit_events BEGIN SELECT RAISE(ABORT,'audit immutable'); END;
+
+CREATE TRIGGER goal_criteria_no_update BEFORE UPDATE ON goal_criteria BEGIN SELECT RAISE(ABORT,'criterion immutable'); END;
+CREATE TRIGGER goal_criteria_no_delete BEFORE DELETE ON goal_criteria BEGIN SELECT RAISE(ABORT,'criterion immutable'); END;
+CREATE TRIGGER goal_criteria_no_insert_after_approval BEFORE INSERT ON goal_criteria
+WHEN EXISTS(SELECT 1 FROM goal_approvals WHERE goal_id=NEW.goal_id)
+BEGIN SELECT RAISE(ABORT,'approved criteria immutable'); END;
+CREATE TRIGGER queue_update_requires_approval BEFORE UPDATE ON queue_entries
+WHEN NOT EXISTS(SELECT 1 FROM tasks t WHERE t.id=NEW.task_id AND t.status='QUEUED'
+  AND t.current_goal_id=NEW.goal_id AND t.effective_goal_id=NEW.goal_id)
+BEGIN SELECT RAISE(ABORT,'queue requires current approval'); END;
+CREATE TRIGGER tool_policy_no_update BEFORE UPDATE ON tool_policies BEGIN SELECT RAISE(ABORT,'policy version immutable'); END;
+CREATE TRIGGER skill_version_no_update BEFORE UPDATE ON skill_versions BEGIN SELECT RAISE(ABORT,'skill version immutable'); END;
+
+-- Approval must precede transition to QUEUED in the same transaction.
+CREATE TRIGGER approve_current_draft BEFORE INSERT ON goal_approvals
+WHEN NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id=NEW.task_id
+  AND t.status='AWAITING_APPROVAL' AND t.current_goal_id=NEW.goal_id)
+BEGIN SELECT RAISE(ABORT,'approval requires current draft'); END;
+CREATE TRIGGER execution_snapshot_no_update
+BEFORE UPDATE OF id,task_id,goal_id,goal_hash,run_number,snapshot_json,claim_token
+ON executions BEGIN SELECT RAISE(ABORT,'execution snapshot immutable'); END;
+CREATE TRIGGER agent_version_no_delete BEFORE DELETE ON agent_versions BEGIN SELECT RAISE(ABORT,'agent history immutable'); END;
+CREATE TRIGGER workflow_version_no_delete BEFORE DELETE ON workflow_versions BEGIN SELECT RAISE(ABORT,'workflow history immutable'); END;
+CREATE TRIGGER tool_policy_no_delete BEFORE DELETE ON tool_policies BEGIN SELECT RAISE(ABORT,'policy history immutable'); END;
+CREATE TRIGGER skill_version_no_delete BEFORE DELETE ON skill_versions BEGIN SELECT RAISE(ABORT,'skill history immutable'); END;
