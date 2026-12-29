@@ -3,6 +3,9 @@
 A local, single-user task orchestrator for Pi Agent. Projects group multiple Git repositories. An AI-generated Goal is reviewed and approved before a selected workflow can execute.
 
 - [Software Requirements Specification](docs/SRS.md)
+- [Technical Design Document](docs/TDD.md)
+- [Implementation Plan](docs/IMPLEMENTATION_PLAN.md)
+- [SQLite schema contract](docs/contracts/schema.sql)
 - [Interactive UI proof of concept](poc/README.md)
 
 ## Run the POC
@@ -20,4 +23,6 @@ node --check poc/app.js
 node --test poc/tests/goal-workflow.test.cjs
 ```
 
-The production application has not been implemented. See the SRS for the implementation contract and remaining requirements.
+The production application has not been implemented. See the SRS, TDD and Implementation Plan for the production implementation contract. The initial technical spike must validate the pinned Pi RPC version and actual sandbox boundary before enabling real execution.
+
+Verify the design schema with `python3 docs/contracts/check_schema.py`.
