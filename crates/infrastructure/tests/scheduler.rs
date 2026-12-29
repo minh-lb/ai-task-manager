@@ -1677,3 +1677,56 @@ async fn docker_production_nonzero_exit_is_not_pass() {
     );
     assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
 }
+
+#[tokio::test]
+async fn bridge_production_exact_broker_policy_and_revocation() {
+    // Hosted CI requires actual filesystem Unix socket. Local sandbox does not
+    // permit bind; ordinary cargo tests cover transport via UnixStream::pair.
+    if std::env::var_os("ATM_TEST_PI_SOCKET").is_none() {
+        return;
+    }
+    use atm_application::definitions::REVIEWER_POLICY;
+    use atm_infrastructure::pi_bridge::Bridge;
+    let f = Fixture::new().await;
+    let (claim, step) = broker_fixture(&f, 0, DEVELOPER_POLICY, "src").await;
+    let broker =
+        f.db.open_tool_broker(&claim.id, &claim.claim_token, &step)
+            .await
+            .unwrap();
+    let bridge = Bridge::for_execution(
+        broker,
+        &atm_domain::Id::new().to_string(),
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(
+        bridge.tool_names(),
+        "atm_read,atm_list,atm_write,atm_delete,atm_mkdir"
+    );
+    bridge.verify_readable(&f.repos[0]).await.unwrap();
+    assert!(bridge.verify_readable(&f.repos[1]).await.is_err());
+    // Actual durable step fence invalidates even a previously live capability.
+    let gate = f.db.exclusive_tool_gate().await;
+    sqlx::query("UPDATE step_runs SET status='CANCELLED' WHERE id=?")
+        .bind(&step)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    drop(gate);
+    assert!(bridge.verify_readable(&f.repos[0]).await.is_err());
+    bridge.revoke().await.unwrap();
+    let (claim, step) = broker_fixture(&f, 1, REVIEWER_POLICY, "src").await;
+    let broker =
+        f.db.open_tool_broker(&claim.id, &claim.claim_token, &step)
+            .await
+            .unwrap();
+    let bridge = Bridge::for_execution(
+        broker,
+        &atm_domain::Id::new().to_string(),
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(bridge.tool_names(), "atm_read,atm_list");
+    bridge.verify_readable(&f.repos[1]).await.unwrap();
+    bridge.revoke().await.unwrap();
+}

@@ -270,3 +270,5 @@ mod workspace_git;
 pub mod pi_rpc;
 
 pub mod pi_launcher;
+
+pub mod pi_bridge;

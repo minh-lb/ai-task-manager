@@ -1,13 +1,16 @@
-"""Actual pinned private launcher, isolated synthetic loopback provider only."""
+"""Actual pinned private launcher/bridge, isolated synthetic loopback provider only."""
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parent
+UNAVAILABLE = "--bridge-unavailable" in sys.argv
+BRIDGE = "--bridge" in sys.argv or UNAVAILABLE
 seen = []
 errors = []
 
@@ -20,13 +23,37 @@ class Provider(BaseHTTPRequestHandler):
             assert self.path == "/v1/chat/completions"
             assert self.headers["Authorization"] == "Bearer fixture-not-a-secret"
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            assert not request.get("tools"), "host or extension tool exposed"
-            assert "private-launcher-probe" in json.dumps(request["messages"])
-            seen.append(True)
+            messages = request["messages"]
+            if BRIDGE:
+                names = sorted(tool["function"]["name"] for tool in request.get("tools", []))
+                assert names == ["atm_list", "atm_read"], names
+                assert "private-bridge-probe" in json.dumps(messages)
+                assert "ATM_BRIDGE_TOKEN" not in json.dumps(request)
+                assert "/tmp/atm-pi-" not in json.dumps(request)
+                tool_results = [m for m in messages if m["role"] == "tool"]
+                if tool_results:
+                    contents = json.dumps(tool_results)
+                    if UNAVAILABLE:
+                        assert "BROKER_UNAVAILABLE" in contents
+                        assert "fixture-capability-not-a-secret" not in contents
+                        assert "/tmp/atm-pi-" not in contents
+                    else:
+                        assert "fixture" in contents and "sha256" in contents
+                    seen.append("result")
+                    chunks = [({"role":"assistant","content":"ATM_BRIDGE_UNAVAILABLE_OK" if UNAVAILABLE else "ATM_BRIDGE_OK"},None),({},"stop")]
+                else:
+                    seen.append("tool")
+                    args = json.dumps({"repo":"00000000-0000-4000-8000-000000000001","path":"src/file"})
+                    chunks = [({"role":"assistant","tool_calls":[{"index":0,"id":"call_bridge","type":"function","function":{"name":"atm_read","arguments":args}}]},None),({},"tool_calls")]
+            else:
+                assert not request.get("tools"), "host or extension tool exposed"
+                assert "private-launcher-probe" in json.dumps(messages)
+                seen.append("answer")
+                chunks = [({"role":"assistant","content":"ATM_PRIVATE_OK"},None),({},"stop")]
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            for delta, reason in [({"role": "assistant", "content": "ATM_PRIVATE_OK"}, None), ({}, "stop")]:
+            for delta, reason in chunks:
                 value = {"id":"fixture","object":"chat.completion.chunk","created":1,"model":"atm-fixture","choices":[{"index":0,"delta":delta,"finish_reason":reason}]}
                 self.wfile.write(("data: " + json.dumps(value) + "\n\n").encode())
             self.wfile.write(b"data: [DONE]\n\n")
@@ -40,13 +67,16 @@ def main():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         env = dict(os.environ)
-        env.update(ATM_TEST_PI_FIXTURE_URL=f"http://127.0.0.1:{server.server_port}/v1",
-                   ATM_TEST_PI_ROOT=str(ROOT), ATM_TEST_PI_NODE=str(Path(shutil.which("node")).resolve()))
+        env.update(ATM_TEST_PI_ROOT=str(ROOT), ATM_TEST_PI_NODE=str(Path(shutil.which("node")).resolve()))
+        env["ATM_TEST_PI_BRIDGE_URL" if BRIDGE else "ATM_TEST_PI_FIXTURE_URL"] = f"http://127.0.0.1:{server.server_port}/v1"
+        if UNAVAILABLE:
+            env["ATM_TEST_PI_BRIDGE_UNAVAILABLE"] = "1"
+        test = "pinned_private_bridge_loopback" if BRIDGE else "pinned_private_launcher_loopback"
         subprocess.run(["cargo","test","--locked","-p","atm-infrastructure","--lib",
-                        "pi_launcher::tests::pinned_private_launcher_loopback","--","--nocapture"],
+                        f"pi_launcher::tests::{test}","--","--nocapture"],
                        cwd=ROOT.parent.parent, env=env, check=True, timeout=180)
-        assert seen == [True] and not errors, (len(seen), errors)
-        print("PASS: pinned private launcher, no model tools, synthetic loopback only")
+        assert seen == (["tool","result"] if BRIDGE else ["answer"]) and not errors, (seen, errors)
+        print(f"PASS: pinned private {'bridge' if BRIDGE else 'launcher'}, synthetic loopback only")
     finally:
         server.shutdown()
         server.server_close()

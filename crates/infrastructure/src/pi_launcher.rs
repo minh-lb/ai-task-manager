@@ -3,6 +3,7 @@
 //! authorization and durable process supervision are separate boundaries.
 use crate::{
     Database,
+    pi_bridge::{Bridge, BridgeGrant},
     pi_rpc::{PiSession, RpcError, ShutdownProof},
 };
 use atm_application::{
@@ -181,6 +182,15 @@ impl RuntimeBundle {
         )
     }
     fn command(&self, session: &PrivateSession, provider: &str, model: &str) -> Result<Command> {
+        self.command_with_bridge(session, provider, model, None)
+    }
+    fn command_with_bridge(
+        &self,
+        session: &PrivateSession,
+        provider: &str,
+        model: &str,
+        bridge: Option<&BridgeGrant>,
+    ) -> Result<Command> {
         session.verify()?;
         let cli = self.cli()?;
         let mut c = Command::new(&self.node);
@@ -192,7 +202,6 @@ impl RuntimeBundle {
                 provider,
                 "--model",
                 model,
-                "--no-tools",
                 "--no-builtin-tools",
                 "--no-extensions",
                 "--no-mcp",
@@ -212,6 +221,20 @@ impl RuntimeBundle {
             .env("CI", "true")
             .env("PI_OFFLINE", "1")
             .env("DO_NOT_TRACK", "1");
+        if let Some(grant) = bridge {
+            let extension = runtime_entry(&self.root, "bridge.ts", false)?;
+            c.arg("--extension")
+                .arg(extension)
+                .args(["--tools", grant.tools()])
+                .env("ATM_BRIDGE_SOCKET", &grant.path)
+                .env("ATM_BRIDGE_TOKEN", grant.token.as_str())
+                .env(
+                    "ATM_BRIDGE_MODE",
+                    if grant.write { "developer" } else { "reader" },
+                );
+        } else {
+            c.arg("--no-tools");
+        }
         // SAFETY: umask is async-signal-safe; no allocations in pre_exec.
         unsafe {
             c.pre_exec(|| {
@@ -392,6 +415,46 @@ impl Database {
         material: &MaterialProvider,
         provider_revision: i64,
     ) -> Result<PiSession> {
+        self.launch_pi_inner(bundle, dir, material, provider_revision, None)
+            .await
+    }
+    /// Bridge is tied to this exact broker-authorized provider/model and
+    /// private session. No arbitrary extension path, tool list or host command.
+    pub async fn launch_selected_pi_with_bridge(
+        &self,
+        bundle: &RuntimeBundle,
+        dir: &PrivateSession,
+        material: &MaterialProvider,
+        provider_revision: i64,
+        bridge: &Bridge,
+    ) -> Result<PiSession> {
+        bridge
+            .grant
+            .check(
+                dir.root
+                    .file_name()
+                    .and_then(|v| v.to_str())
+                    .ok_or(LaunchError::Directory)?,
+                Some(material),
+            )
+            .map_err(|_| LaunchError::Provider)?;
+        self.launch_pi_inner(
+            bundle,
+            dir,
+            material,
+            provider_revision,
+            Some(&bridge.grant),
+        )
+        .await
+    }
+    async fn launch_pi_inner(
+        &self,
+        bundle: &RuntimeBundle,
+        dir: &PrivateSession,
+        material: &MaterialProvider,
+        provider_revision: i64,
+        bridge: Option<&BridgeGrant>,
+    ) -> Result<PiSession> {
         if dir.root.parent() != Some(self.data_root.join("runtime-sessions").as_path())
             || crate::workspace_git::workspace_key(&self.data_root)
                 .ok()
@@ -404,7 +467,25 @@ impl Database {
         let (key, secret) = self
             .selected_credential(&mut tx, material, provider_revision)
             .await?;
-        let mut c = bundle.command(dir, provider_identity(material.kind).0, &material.model)?;
+        let mut c = if let Some(grant) = bridge {
+            grant
+                .check(
+                    dir.root
+                        .file_name()
+                        .and_then(|v| v.to_str())
+                        .ok_or(LaunchError::Directory)?,
+                    Some(material),
+                )
+                .map_err(|_| LaunchError::Provider)?;
+            bundle.command_with_bridge(
+                dir,
+                provider_identity(material.kind).0,
+                &material.model,
+                Some(grant),
+            )?
+        } else {
+            bundle.command(dir, provider_identity(material.kind).0, &material.model)?
+        };
         dir.claim_launch()?;
         c.env(key, secret.as_str());
         let child = PiSession::spawn_trusted(c)?;
@@ -633,5 +714,72 @@ mod tests {
             crate::pi_rpc::PromptResult::Completed("ATM_PRIVATE_OK".into())
         );
         assert!(!dir.cwd.join(".git").exists());
+    }
+    #[tokio::test]
+    async fn pinned_private_bridge_loopback() {
+        let Some(url) = std::env::var_os("ATM_TEST_PI_BRIDGE_URL") else {
+            return;
+        };
+        let url = url.into_string().unwrap();
+        assert!(url.starts_with("http://127.0.0.1:") && url.ends_with("/v1"));
+        let node = PathBuf::from(std::env::var_os("ATM_TEST_PI_NODE").unwrap());
+        let root = PathBuf::from(std::env::var_os("ATM_TEST_PI_ROOT").unwrap());
+        let bundle = RuntimeBundle::open(&node, &root).await.unwrap();
+        let t = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let id = atm_domain::Id::new().to_string();
+        let dir = PrivateSession::create(t.path(), &id).unwrap();
+        // Explicit negative fixture tests extension load and generic errors
+        // on machines where filesystem Unix socket binding is prohibited.
+        let unavailable = std::env::var_os("ATM_TEST_PI_BRIDGE_UNAVAILABLE").is_some();
+        let bridge = if unavailable {
+            None
+        } else {
+            Some(Bridge::fixture(&id, Duration::from_secs(60)).unwrap())
+        };
+        let no_socket = BridgeGrant::unavailable_fixture(&id);
+        let grant = match &bridge {
+            Some(bridge) => {
+                bridge.grant.check(&id, None).unwrap();
+                &bridge.grant
+            }
+            None => &no_socket,
+        };
+        let command = bundle
+            .command_with_bridge(&dir, "atm-fixture", "atm-fixture", Some(grant))
+            .unwrap();
+        dir.claim_launch().unwrap();
+        let models = serde_json::json!({"providers":{"atm-fixture":{"baseUrl":url,"api":"openai-completions","apiKey":"fixture-not-a-secret","models":[{"id":"atm-fixture","name":"ATM fixture","reasoning":false,"input":["text"],"contextWindow":16384,"maxTokens":1024}]}}});
+        std::fs::write(
+            dir.agent.join("models.json"),
+            serde_json::to_vec(&models).unwrap(),
+        )
+        .unwrap();
+        let mut session = PiSession::spawn_trusted(command).unwrap();
+        let result = async {
+            session
+                .handshake("atm-fixture", "atm-fixture", Duration::from_secs(20))
+                .await?;
+            session
+                .prompt("private-bridge-probe", Duration::from_secs(30))
+                .await
+        }
+        .await;
+        let stopped = session.shutdown(Duration::from_secs(5)).await;
+        if let Some(bridge) = bridge {
+            bridge.revoke().await.unwrap();
+        }
+        assert_eq!(stopped, ShutdownProof::Stopped);
+        assert_eq!(
+            result.unwrap(),
+            crate::pi_rpc::PromptResult::Completed(
+                if unavailable {
+                    "ATM_BRIDGE_UNAVAILABLE_OK"
+                } else {
+                    "ATM_BRIDGE_OK"
+                }
+                .into()
+            )
+        );
     }
 }

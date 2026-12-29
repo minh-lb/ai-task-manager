@@ -73,6 +73,14 @@ jobs:
           test "$(./node_modules/.bin/pi --version)" = 1.12.0
       - name: Verify private pinned launcher against local fixture
         run: python3 runtime/pi/test_launcher.py
+      - name: Verify private Unix endpoint and real Pi bridge
+        env:
+          ATM_TEST_PI_SOCKET: '1'
+        run: |
+          cargo test --locked -p atm-infrastructure --lib pi_bridge::tests::capability_scope_expiry_and_revocation -- --nocapture
+          cargo test --locked -p atm-infrastructure --test scheduler bridge_production_exact_broker_policy_and_revocation -- --nocapture
+          python3 runtime/pi/test_launcher.py --bridge
+          python3 runtime/pi/test_launcher.py --bridge-unavailable
       - name: Build Next static export and serve via Rust
         working-directory: spikes/m0
         run: |
