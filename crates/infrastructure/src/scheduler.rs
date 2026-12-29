@@ -187,7 +187,11 @@ pub(crate) async fn execution_record(
     Ok(())
 }
 impl Database {
-    fn claim_paths(&self, id: &str, goal: &GoalEnvelope) -> Result<Vec<ClaimedRepository>> {
+    pub(crate) fn claim_paths(
+        &self,
+        id: &str,
+        goal: &GoalEnvelope,
+    ) -> Result<Vec<ClaimedRepository>> {
         let mut paths = Vec::new();
         for repo in &goal.repositories {
             let parsed: Id = repo

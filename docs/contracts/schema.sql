@@ -110,7 +110,7 @@ CREATE TABLE executions (
   status TEXT NOT NULL CHECK(status IN ('PREPARING','RUNNING','VERIFYING','FIXING','AWAITING_ACCEPTANCE',
     'BLOCKED','STOPPING','STOPPED','INTERRUPTED','COMPLETED','FAILED')),
   runner_id TEXT, claim_token TEXT NOT NULL UNIQUE, runner_identity_json TEXT CHECK(runner_identity_json IS NULL OR json_valid(runner_identity_json)),
-  heartbeat_at TEXT, stopped_confirmed INTEGER NOT NULL DEFAULT 0 CHECK(stopped_confirmed IN (0,1)),
+  heartbeat_at TEXT, provisioning_token TEXT, provisioned_at TEXT, stopped_confirmed INTEGER NOT NULL DEFAULT 0 CHECK(stopped_confirmed IN (0,1)),
   fix_rounds INTEGER NOT NULL DEFAULT 0 CHECK(fix_rounds>=0), workspace_digest TEXT, candidate_digest TEXT, failure_reason TEXT,
   pending_repair_json TEXT CHECK(pending_repair_json IS NULL OR json_valid(pending_repair_json)),
   revision INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT,
@@ -121,6 +121,7 @@ CREATE TABLE executions (
 CREATE UNIQUE INDEX task_one_active_execution ON executions(task_id)
   WHERE status IN ('PREPARING','RUNNING','VERIFYING','FIXING','AWAITING_ACCEPTANCE','BLOCKED','STOPPING','INTERRUPTED');
 CREATE INDEX execution_capacity_idx ON executions(status);
+CREATE UNIQUE INDEX execution_provisioning_token ON executions(provisioning_token) WHERE provisioning_token IS NOT NULL;
 CREATE TABLE repo_locks (
   common_dir_key TEXT PRIMARY KEY, execution_id TEXT NOT NULL REFERENCES executions(id),
   claim_token TEXT NOT NULL, acquired_at TEXT NOT NULL, heartbeat_at TEXT,

@@ -542,3 +542,287 @@ async fn idle_confirmed_slot_released_but_lock_retained_and_not_before_respected
         "QUEUED"
     );
 }
+
+#[tokio::test]
+async fn private_worktrees_pin_base_and_never_touch_dirty_sources() {
+    use atm_infrastructure::workspace::ProvisionOutcome;
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new().await;
+    let original = f.temp.path().join("repo0");
+    std::fs::create_dir(original.join("src")).unwrap();
+    std::fs::write(original.join("src/raw.bin"), [0, 255, 13, 10, 7]).unwrap();
+    std::fs::write(original.join("src/run.sh"), b"#!/bin/sh\necho fixture\n").unwrap();
+    std::fs::set_permissions(
+        original.join("src/run.sh"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(
+        original.join(".gitattributes"),
+        b"*.bin filter=fixture -text\n",
+    )
+    .unwrap();
+    git(&original, &["add", "."]);
+    commit(&original, "content");
+    // Source smudge filter is deliberately configured after committing, and must never run.
+    let sentinel = f.temp.path().join("filter-ran");
+    git(
+        &original,
+        &[
+            "config",
+            "filter.fixture.smudge",
+            &format!("touch {}; cat", sentinel.to_str().unwrap()),
+        ],
+    );
+
+    let t = f
+        .task(
+            "workspaces",
+            &f.project,
+            vec![f.repos[0].clone(), f.repos[1].clone()],
+            Priority::High,
+            StartMode::Auto,
+        )
+        .await;
+    let now = Utc::now() + Duration::seconds(1);
+    let c = f.db.claim_next(now).await.unwrap().unwrap();
+    let pinned = c
+        .repositories
+        .iter()
+        .find(|r| r.repository_id == f.repos[0])
+        .unwrap();
+    // Source advances AFTER claim; dirty and untracked bytes must never enter the worktree.
+    commit(&original, "later branch");
+    git(&original, &["branch", "-m", "moved-after-claim"]);
+    std::fs::write(original.join("src/raw.bin"), b"dirty original").unwrap();
+    std::fs::write(original.join("untracked"), b"private working copy").unwrap();
+    let before = Command::new("git")
+        .arg("-C")
+        .arg(&original)
+        .args(["status", "--porcelain=v1", "-z"])
+        .output()
+        .unwrap()
+        .stdout;
+    assert!(f.db.provision_claim(&c.id, "wrong-token").await.is_err());
+    let outcome = f.db.provision_claim(&c.id, &c.claim_token).await.unwrap();
+    assert_eq!(outcome, ProvisionOutcome::Ready);
+    assert_eq!(
+        std::fs::read(pinned.workspace_path.join("src/raw.bin")).unwrap(),
+        [0, 255, 13, 10, 7]
+    );
+    assert_ne!(
+        std::fs::metadata(pinned.workspace_path.join("src/run.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o100,
+        0
+    );
+    assert!(!pinned.workspace_path.join("untracked").exists());
+    assert!(!sentinel.exists());
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(
+        std::fs::metadata(pinned.workspace_path.join("src/raw.bin"))
+            .unwrap()
+            .nlink(),
+        1
+    );
+    let private_status = Command::new("git")
+        .arg("-C")
+        .arg(&pinned.workspace_path)
+        .args(["status", "--porcelain=v1", "-z"])
+        .output()
+        .unwrap();
+    assert!(private_status.status.success() && private_status.stdout.is_empty());
+
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(&pinned.workspace_path)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(head.stdout).unwrap().trim(),
+        pinned.base_commit
+    );
+    let branch = Command::new("git")
+        .arg("-C")
+        .arg(&pinned.workspace_path)
+        .args(["branch", "--show-current"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(branch.stdout).unwrap().trim(),
+        pinned.working_branch
+    );
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&original)
+        .args(["status", "--porcelain=v1", "-z"])
+        .output()
+        .unwrap()
+        .stdout;
+    assert_eq!(before, status);
+    assert_eq!(
+        std::fs::read(original.join("src/raw.bin")).unwrap(),
+        b"dirty original"
+    );
+    let branches = Command::new("git")
+        .arg("-C")
+        .arg(&original)
+        .args(["branch", "--list", "atm/*"])
+        .output()
+        .unwrap();
+    assert!(branches.stdout.is_empty());
+    assert_eq!(
+        f.db.get_task(&t.id).await.unwrap().item.status.as_str(),
+        "RUNNING"
+    );
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM execution_repositories WHERE provisioning_status='CREATED'"
+        )
+        .await,
+        2
+    );
+    assert_eq!(count(&f.db,"SELECT count(*) FROM executions WHERE provisioned_at IS NOT NULL AND status='PREPARING'").await,1);
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+    assert!(f.db.provision_claim(&c.id, &c.claim_token).await.is_err());
+    assert_eq!(f.db.integrity().await.unwrap(), "ok");
+    f.db.close().await;
+    let reopened = Database::open(f.dir.path()).await.unwrap();
+    assert_eq!(
+        reopened.get_task(&t.id).await.unwrap().item.status.as_str(),
+        "INTERRUPTED"
+    );
+    assert_eq!(count(&reopened, "SELECT count(*) FROM repo_locks").await, 2);
+    assert!(pinned.workspace_path.exists());
+}
+#[tokio::test]
+async fn second_repository_symlink_failure_rolls_back_only_owned_artifacts() {
+    use atm_infrastructure::workspace::ProvisionOutcome;
+    let f = Fixture::new().await;
+    // Determine physical order so the second repository is the failing one.
+    let keys: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id,common_dir_key FROM repositories WHERE project_id=? ORDER BY common_dir_key",
+    )
+    .bind(&f.project)
+    .fetch_all(f.db.pool())
+    .await
+    .unwrap();
+    let first = keys[0].0.clone();
+    let second = keys[1].0.clone();
+    let source: String = sqlx::query_scalar("SELECT canonical_path FROM repositories WHERE id=?")
+        .bind(&second)
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    std::os::unix::fs::symlink(
+        "/nonexistent/fixture",
+        Path::new(&source).join("unsafe-link"),
+    )
+    .unwrap();
+    git(Path::new(&source), &["add", "unsafe-link"]);
+    commit(Path::new(&source), "link");
+    let t = f
+        .task(
+            "rollback",
+            &f.project,
+            vec![first, second],
+            Priority::High,
+            StartMode::Auto,
+        )
+        .await;
+    let c =
+        f.db.claim_next(Utc::now() + Duration::seconds(1))
+            .await
+            .unwrap()
+            .unwrap();
+    let root = c.repositories[0]
+        .workspace_path
+        .parent()
+        .unwrap()
+        .to_owned();
+    let outcome = f.db.provision_claim(&c.id, &c.claim_token).await.unwrap();
+    assert_eq!(outcome, ProvisionOutcome::Failed);
+    assert!(!root.exists());
+    assert!(
+        Path::new(&source)
+            .join("unsafe-link")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM execution_repositories WHERE provisioning_status='REMOVED'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 0);
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM executions WHERE stopped_confirmed=1 AND status='FAILED'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        f.db.get_task(&t.id).await.unwrap().item.status.as_str(),
+        "FAILED"
+    );
+}
+#[tokio::test]
+async fn preexisting_workspace_preserved_and_concurrent_provision_is_fenced() {
+    use atm_infrastructure::workspace::ProvisionOutcome;
+    use std::os::unix::fs::DirBuilderExt;
+    let f = Fixture::new().await;
+    let t = f
+        .task(
+            "preserve",
+            &f.project,
+            vec![f.repos[0].clone()],
+            Priority::High,
+            StartMode::Auto,
+        )
+        .await;
+    let c =
+        f.db.claim_next(Utc::now() + Duration::seconds(1))
+            .await
+            .unwrap()
+            .unwrap();
+    let root = c.repositories[0].workspace_path.parent().unwrap();
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(root)
+        .unwrap();
+    std::fs::write(root.join("sentinel"), b"unknown ownership").unwrap();
+    let (a, b) = tokio::join!(
+        f.db.provision_claim(&c.id, &c.claim_token),
+        f.db.provision_claim(&c.id, &c.claim_token)
+    );
+    let results = [a, b];
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| matches!(r, Ok(ProvisionOutcome::Interrupted)))
+            .count(),
+        1
+    );
+    assert_eq!(results.iter().filter(|r| r.is_err()).count(), 1);
+    assert_eq!(
+        std::fs::read(root.join("sentinel")).unwrap(),
+        b"unknown ownership"
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 1);
+    assert_eq!(
+        f.db.get_task(&t.id).await.unwrap().item.status.as_str(),
+        "INTERRUPTED"
+    );
+}

@@ -248,3 +248,5 @@ pub mod tasks;
 pub mod goal_material;
 pub mod goal_versions;
 pub mod scheduler;
+pub mod workspace;
+mod workspace_git;
