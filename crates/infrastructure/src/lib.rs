@@ -211,3 +211,6 @@ impl Database {
         })
     }
 }
+
+pub mod catalog;
+pub mod git;

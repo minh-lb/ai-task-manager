@@ -24,6 +24,7 @@ dependencies = [
  "atm-domain",
  "serde",
  "serde_json",
+ "utoipa",
 ]
 
 [[package]]
@@ -41,10 +42,13 @@ version = "0.1.0"
 dependencies = [
  "atm-application",
  "atm-domain",
+ "base64",
  "chrono",
  "fs2",
  "libc",
+ "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tempfile",
  "thiserror",
