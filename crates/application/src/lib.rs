@@ -69,3 +69,9 @@ pub struct NewAudit {
     pub correlation_id: Id,
     pub payload: Value,
 }
+
+pub mod catalog;
+
+pub mod settings;
+
+pub mod definitions;

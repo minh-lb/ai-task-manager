@@ -101,6 +101,7 @@ pub enum DbError {
 #[derive(Clone)]
 pub struct Database {
     pool: SqlitePool,
+    secrets: secrets::SecretStore,
 }
 impl Database {
     pub async fn open(dir: &Path) -> Result<Self, DbError> {
@@ -119,7 +120,12 @@ impl Database {
             .connect_with(options)
             .await?;
         sqlx::migrate!("../../migrations").run(&pool).await?;
-        Ok(Self { pool })
+        let secrets = secrets::SecretStore::open(dir)?;
+        let db = Self { pool, secrets };
+        db.initialize_settings().await?;
+        db.initialize_policies().await?;
+        db.reconcile_secrets().await?;
+        Ok(db)
     }
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
@@ -211,3 +217,11 @@ impl Database {
         })
     }
 }
+
+pub mod catalog;
+pub mod git;
+
+mod secrets;
+pub mod settings;
+
+pub mod definitions;
