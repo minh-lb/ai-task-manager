@@ -46,7 +46,7 @@ impl Kind {
         }
     }
 }
-fn version<T: DeserializeOwned + Serialize>(
+pub(crate) fn version<T: DeserializeOwned + Serialize>(
     row: SqliteRow,
     col: &str,
 ) -> Result<DefinitionVersion<T>> {
@@ -170,7 +170,7 @@ async fn patch<T: Serialize + DeserializeOwned>(
     catalog::record(tx, &old.id, &format!("{label}.updated"), result.revision).await?;
     Ok(result)
 }
-async fn policy(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<ToolPolicy> {
+pub(crate) async fn policy(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<ToolPolicy> {
     let row = sqlx::query("SELECT * FROM tool_policies WHERE id=?")
         .bind(id)
         .fetch_optional(&mut **tx)
@@ -230,7 +230,10 @@ async fn validate_agent(tx: &mut Transaction<'_, Sqlite>, config: &mut AgentConf
     }
     Ok(())
 }
-async fn active_agent_version(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<AgentConfig> {
+pub(crate) async fn active_agent_version(
+    tx: &mut Transaction<'_, Sqlite>,
+    id: &str,
+) -> Result<AgentConfig> {
     let row=sqlx::query("SELECT av.*,a.archived_at FROM agent_versions av JOIN agents a ON a.id=av.agent_id WHERE av.id=?").bind(id).fetch_optional(&mut **tx).await?.ok_or(CatalogError::Invalid)?;
     catalog::active(&row.try_get("archived_at")?)?;
     let v: DefinitionVersion<AgentConfig> = version(row, "config_json")?;
@@ -238,7 +241,7 @@ async fn active_agent_version(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Res
     validate_agent(tx, &mut config).await?;
     Ok(config)
 }
-async fn validate_workflow(
+pub(crate) async fn validate_workflow(
     tx: &mut Transaction<'_, Sqlite>,
     spec: &mut WorkflowSpec,
 ) -> Result<()> {

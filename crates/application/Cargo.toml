@@ -12,3 +12,4 @@ utoipa.workspace = true
 zeroize = "1.9.2"
 serde_json_canonicalizer = "=0.4.1"
 sha2 = "0.10.9"
+unicode-normalization = "0.1.26"

@@ -75,3 +75,7 @@ pub mod catalog;
 pub mod settings;
 
 pub mod definitions;
+
+pub mod tasks;
+
+pub mod goals;

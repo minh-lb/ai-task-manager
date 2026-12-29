@@ -26,7 +26,9 @@ use uuid::Uuid;
 
 mod catalog;
 mod definitions;
+mod goals;
 mod settings;
+mod tasks;
 
 const BOOTSTRAP_TTL: Duration = Duration::from_secs(300);
 const SESSION_TTL: Duration = Duration::from_secs(8 * 60 * 60);
@@ -49,6 +51,7 @@ struct Auth {
 #[derive(Clone)]
 pub struct AppState {
     db: Database,
+    dev_fake_goals: bool,
     host: String,
     origin: String,
     cookie_name: String,
@@ -61,6 +64,7 @@ impl AppState {
         let host = addr.to_string();
         let state = Self {
             db,
+            dev_fake_goals: false,
             origin: format!("http://{host}"),
             host,
             cookie_name: format!("atm_session_{}", addr.port()),
@@ -70,6 +74,10 @@ impl AppState {
             })),
         };
         (state, secret)
+    }
+    pub fn with_dev_fake_goals(mut self, enabled: bool) -> Self {
+        self.dev_fake_goals = enabled;
+        self
     }
     fn session(&self, headers: &HeaderMap, csrf: bool) -> Result<SessionResponse, ApiError> {
         let cookie = cookie_value(headers, &self.cookie_name).ok_or_else(ApiError::unauthorized)?;
@@ -406,6 +414,8 @@ fn base_router() -> Router<AppState> {
         .merge(catalog::routes())
         .merge(settings::routes())
         .merge(definitions::routes())
+        .merge(tasks::routes())
+        .merge(goals::routes())
         .route("/api/{*rest}", get(api_not_found).post(api_not_found))
         .layer(DefaultBodyLimit::max(256 * 1024))
 }
@@ -468,7 +478,20 @@ pub fn router_with_web(state: AppState, web: &std::path::Path, csp: HeaderValue)
         definitions::get_workflow,
         definitions::patch_workflow,
         definitions::archive_workflow,
-        definitions::workflow_versions
+        definitions::workflow_versions,
+        tasks::list_tasks,
+        tasks::create_task,
+        tasks::get_task,
+        tasks::run_task,
+        tasks::retry_task,
+        tasks::stop_task,
+        tasks::revise_scope,
+        goals::generate,
+        goals::history,
+        goals::detail,
+        goals::revise,
+        goals::approve,
+        goals::get_job
     ),
     components(schemas(
         HealthResponse,

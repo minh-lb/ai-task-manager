@@ -32,10 +32,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut web = None;
     let mut port = 0u16;
     let mut skill_command = None;
+    let mut dev_fake_goals = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--data-dir" => data = Some(PathBuf::from(args.next().ok_or("missing data dir")?)),
             "--web-dir" => web = Some(PathBuf::from(args.next().ok_or("missing web dir")?)),
+            "--dev-fake-goals" => dev_fake_goals = true,
             "--port" => port = args.next().ok_or("missing port")?.parse()?,
             "skill" => {
                 let action = args.next().ok_or("missing skill action")?;
@@ -60,7 +62,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
             _ => {
                 return Err(
-                    "usage: atm-server [--data-dir DIR] [--web-dir DIR] [--port PORT] | --openapi"
+                    "usage: atm-server [--data-dir DIR] [--web-dir DIR] [--port PORT] [--dev-fake-goals] | --openapi"
                         .into(),
                 );
             }
@@ -105,6 +107,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await?;
     let addr = listener.local_addr()?;
     let (state, token) = AppState::new(db.clone(), addr);
+    let state = state.with_dev_fake_goals(dev_fake_goals);
     let app = match web {
         Some(dir) => {
             let csp = HeaderValue::from_str(std::fs::read_to_string(dir.join("csp.txt"))?.trim())?;

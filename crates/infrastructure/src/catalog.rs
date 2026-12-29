@@ -24,6 +24,16 @@ pub enum CatalogError {
     InUse,
     #[error("Idempotency key reused with different input")]
     ReplayConflict,
+    #[error("Goal is no longer current")]
+    GoalStale,
+    #[error("Approved material changed")]
+    MaterialChanged,
+    #[error("Runtime is unavailable")]
+    RuntimeUnavailable,
+    #[error("Effective Goal approval required")]
+    ApprovalRequired,
+    #[error("Read-only job limit reached")]
+    JobLimit,
     #[error("Database unavailable")]
     Db(#[from] DbError),
     #[error("Database unavailable")]
@@ -100,8 +110,18 @@ pub(crate) async fn save_replay<T: Serialize>(
     hash: &str,
     value: &T,
 ) -> Result<()> {
-    sqlx::query("INSERT INTO idempotency_keys(operation,key,request_hash,response_status,response_json,created_at) VALUES(?,?,?,201,?,?)")
-        .bind(op).bind(key).bind(hash).bind(serde_json::to_string(value)?).bind(now()).execute(&mut **tx).await?;
+    save_replay_status(tx, op, key, hash, 201, value).await
+}
+pub(crate) async fn save_replay_status<T: Serialize>(
+    tx: &mut Transaction<'_, Sqlite>,
+    op: &str,
+    key: &str,
+    hash: &str,
+    status: i64,
+    value: &T,
+) -> Result<()> {
+    sqlx::query("INSERT INTO idempotency_keys(operation,key,request_hash,response_status,response_json,created_at) VALUES(?,?,?,?,?,?)")
+        .bind(op).bind(key).bind(hash).bind(status).bind(serde_json::to_string(value)?).bind(now()).execute(&mut **tx).await?;
     Ok(())
 }
 pub(crate) async fn record(
@@ -163,7 +183,7 @@ fn repository(row: SqliteRow) -> Result<Repository> {
         access_status,
     })
 }
-async fn project_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<Project> {
+pub(crate) async fn project_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<Project> {
     project(
         sqlx::query(&format!("{PROJECT_SELECT} WHERE p.id=?"))
             .bind(id)
@@ -172,7 +192,7 @@ async fn project_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<Projec
             .ok_or(CatalogError::NotFound)?,
     )
 }
-async fn repo_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<Repository> {
+pub(crate) async fn repo_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<Repository> {
     repository(
         sqlx::query("SELECT * FROM repositories WHERE id=?")
             .bind(id)
