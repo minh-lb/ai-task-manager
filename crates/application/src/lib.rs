@@ -79,3 +79,5 @@ pub mod definitions;
 pub mod tasks;
 
 pub mod goals;
+
+pub mod chat;

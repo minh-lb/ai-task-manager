@@ -191,7 +191,27 @@ async fn policies(
     })
 }
 async fn snapshot_db(tx: &mut Transaction<'_, Sqlite>, task: &Task) -> Result<MaterialContext> {
-    let selected = selection(tx, &task.project_id, &task.repository_ids, &task.execution).await?;
+    snapshot_context(
+        tx,
+        &task.id,
+        &task.instructions,
+        &task.project_id,
+        &task.repository_ids,
+        &task.execution,
+    )
+    .await
+}
+/// Selected material for a trusted Task or a read-only Chat session. No fake
+/// task record is created, and no writer authority follows from this context.
+pub(crate) async fn snapshot_context(
+    tx: &mut Transaction<'_, Sqlite>,
+    context_id: &str,
+    instructions: &str,
+    project_id: &str,
+    repository_ids: &[String],
+    selection_kind: &ExecutionSelection,
+) -> Result<MaterialContext> {
+    let selected = selection(tx, project_id, repository_ids, selection_kind).await?;
     let mut repos = Vec::with_capacity(selected.len());
     for r in selected {
         let mut checks = r.checks;
@@ -206,17 +226,17 @@ async fn snapshot_db(tx: &mut Transaction<'_, Sqlite>, task: &Task) -> Result<Ma
         });
     }
     repos.sort_by(|a, b| a.repository_id.cmp(&b.repository_id));
-    let execution = execution_material(tx, &task.execution).await?;
+    let execution = execution_material(tx, selection_kind).await?;
     let policies = policies(tx, &execution).await?;
     Ok(MaterialContext {
-        task_id: task.id.clone(),
-        instructions: task.instructions.clone(),
+        task_id: context_id.into(),
+        instructions: instructions.into(),
         repositories: repos,
         execution,
         policies,
     })
 }
-fn db_context_hash(ctx: &MaterialContext) -> Result<String> {
+pub(crate) fn db_context_hash(ctx: &MaterialContext) -> Result<String> {
     let mut ctx = ctx.clone();
     for r in &mut ctx.repositories {
         r.base_commit.clear();
@@ -232,21 +252,25 @@ pub async fn unchanged_db(
     let actual = snapshot_db(tx, task).await?;
     Ok(db_context_hash(&actual)? == db_context_hash(expected)?)
 }
+pub(crate) async fn pin_context(ctx: &mut MaterialContext) -> Result<()> {
+    for r in &mut ctx.repositories {
+        let found = git::inspect(&r.canonical_path, &r.source_branch)
+            .await
+            .map_err(|_| CatalogError::Invalid)?;
+        if found.root != r.canonical_path || found.common_dir_key != r.common_dir_key {
+            return Err(CatalogError::Revision);
+        }
+        r.base_commit = found.base_commit;
+    }
+    Ok(())
+}
 impl Database {
     pub async fn resolve_goal_material(&self, id: &str) -> Result<(Task, MaterialContext)> {
         let mut tx = self.pool().begin().await?;
         let task = task_tx(&mut tx, id).await?;
         let mut ctx = snapshot_db(&mut tx, &task).await?;
         tx.commit().await?;
-        for r in &mut ctx.repositories {
-            let found = git::inspect(&r.canonical_path, &r.source_branch)
-                .await
-                .map_err(|_| CatalogError::Invalid)?;
-            if found.root != r.canonical_path || found.common_dir_key != r.common_dir_key {
-                return Err(CatalogError::Revision);
-            }
-            r.base_commit = found.base_commit;
-        }
+        pin_context(&mut ctx).await?;
         // Read transaction has ended before Git access. Revalidate revision/material in a fresh snapshot.
         let mut tx = self.pool().begin().await?;
         let current = task_tx(&mut tx, id).await?;

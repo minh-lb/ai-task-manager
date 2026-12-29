@@ -150,6 +150,9 @@ impl Database {
         db.reconcile_goal_jobs()
             .await
             .map_err(|_| DbError::GoalRecovery)?;
+        db.reconcile_chat_jobs()
+            .await
+            .map_err(|_| DbError::GoalRecovery)?;
         db.interrupt_uncertain_executions()
             .await
             .map_err(|_| DbError::ExecutionRecovery)?;
@@ -280,3 +283,5 @@ pub mod readonly_git;
 pub mod process_identity;
 
 pub mod job_runtime;
+
+pub mod chat;

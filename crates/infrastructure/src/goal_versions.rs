@@ -16,7 +16,7 @@ use serde_json::json;
 use sqlx::{Row, Sqlite, Transaction};
 type Result<T> = std::result::Result<T, CatalogError>;
 #[path = "goal_runtime.rs"]
-mod runtime;
+pub(crate) mod runtime;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

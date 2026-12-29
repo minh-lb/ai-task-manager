@@ -56,6 +56,22 @@ fn inside(prefixes: &[String], path: &str) -> bool {
 fn visible(prefixes: &[String], path: &str) -> bool {
     inside(prefixes, path) || prefixes.iter().any(|p| prefix_contains(path, p))
 }
+#[derive(Clone, Copy)]
+enum ReadKind {
+    Goal,
+    Chat,
+}
+async fn read_context(
+    db: &crate::Database,
+    job: &str,
+    kind: ReadKind,
+) -> Result<(atm_application::goals::MaterialContext, String)> {
+    match kind {
+        ReadKind::Goal => db.goal_read_context(job).await,
+        ReadKind::Chat => db.chat_read_context(job).await,
+    }
+    .map_err(BrokerError::from)
+}
 impl CommittedSnapshot {
     /// Data root and individual ID come from the manager, selections from a
     /// verified durable material snapshot (never an RPC or model host path).
@@ -70,7 +86,7 @@ impl CommittedSnapshot {
         data_root: &Path,
         session_id: &str,
         selections: Vec<ReadSelection>,
-        guard: Option<(&crate::Database, &str, tokio::time::Instant)>,
+        guard: Option<(&crate::Database, &str, tokio::time::Instant, ReadKind)>,
     ) -> Result<Self> {
         if !broker::valid_id(session_id) || selections.is_empty() || selections.len() > 64 {
             return Err(BrokerError::ScopeDenied);
@@ -82,9 +98,9 @@ impl CommittedSnapshot {
         let mut trees = BTreeMap::new();
         let mut budget = Budget::default();
         for selection in selections {
-            if let Some((db, job, deadline)) = guard
+            if let Some((db, job, deadline, kind)) = guard
                 && (tokio::time::Instant::now() >= deadline
-                    || db.goal_read_context(job).await.is_err())
+                    || read_context(db, job, kind).await.is_err())
             {
                 root.rollback().map_err(error)?;
                 return Err(BrokerError::ScopeDenied);
@@ -124,8 +140,9 @@ impl CommittedSnapshot {
                 },
             );
         }
-        if let Some((db, job, deadline)) = guard
-            && (tokio::time::Instant::now() >= deadline || db.goal_read_context(job).await.is_err())
+        if let Some((db, job, deadline, kind)) = guard
+            && (tokio::time::Instant::now() >= deadline
+                || read_context(db, job, kind).await.is_err())
         {
             root.rollback().map_err(error)?;
             return Err(BrokerError::ScopeDenied);
@@ -247,6 +264,7 @@ pub struct GoalReadBroker {
     request_hash: String,
     provider: atm_application::goals::MaterialProvider,
     snapshot: Option<CommittedSnapshot>,
+    kind: ReadKind,
 }
 pub(crate) fn selected_goal_provider(
     material: &atm_application::goals::MaterialContext,
@@ -287,16 +305,21 @@ impl GoalReadBroker {
         job_id: &str,
         deadline: tokio::time::Instant,
     ) -> Result<Self> {
+        Self::open_kind(db, job_id, deadline, ReadKind::Goal).await
+    }
+    async fn open_kind(
+        db: &crate::Database,
+        job_id: &str,
+        deadline: tokio::time::Instant,
+        kind: ReadKind,
+    ) -> Result<Self> {
         if !broker::valid_id(job_id)
             || workspace_git::workspace_key(&db.data_root).ok().as_deref()
                 != Some(&db.data_root_key)
         {
             return Err(BrokerError::ScopeDenied);
         }
-        let (material, request_hash) = db
-            .goal_read_context(job_id)
-            .await
-            .map_err(BrokerError::from)?;
+        let (material, request_hash) = read_context(db, job_id, kind).await?;
         let provider = selected_goal_provider(&material)?;
         // Before approval only the explicitly selected repos may be read, from
         // pinned commits. Scope suggestions are not yet writer authorization.
@@ -312,7 +335,7 @@ impl GoalReadBroker {
             &db.data_root,
             job_id,
             selections,
-            Some((db, job_id, deadline)),
+            Some((db, job_id, deadline, kind)),
         )
         .await?;
         let b = Self {
@@ -321,16 +344,13 @@ impl GoalReadBroker {
             request_hash,
             provider,
             snapshot: Some(snapshot),
+            kind,
         };
         b.check().await?;
         Ok(b)
     }
     async fn check(&self) -> Result<()> {
-        let (_, hash) = self
-            .db
-            .goal_read_context(&self.job_id)
-            .await
-            .map_err(BrokerError::from)?;
+        let (_, hash) = read_context(&self.db, &self.job_id, self.kind).await?;
         if hash != self.request_hash {
             return Err(BrokerError::ScopeDenied);
         }
@@ -380,6 +400,34 @@ impl Drop for GoalReadBroker {
     }
 }
 
+/// A distinct typed issuer; only persisted Chat jobs can construct this.
+pub struct ChatReadBroker(GoalReadBroker);
+impl ChatReadBroker {
+    pub async fn open_until(
+        db: &crate::Database,
+        job_id: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<Self> {
+        Ok(Self(
+            GoalReadBroker::open_kind(db, job_id, deadline, ReadKind::Chat).await?,
+        ))
+    }
+    pub(crate) fn provider(&self) -> &atm_application::goals::MaterialProvider {
+        self.0.provider()
+    }
+    pub(crate) fn job_id(&self) -> &str {
+        self.0.job_id()
+    }
+    pub async fn read(&self, repo: &str, path: &str) -> Result<FileData> {
+        self.0.read(repo, path).await
+    }
+    pub async fn list(&self, repo: &str, path: &str) -> Result<Vec<FileEntry>> {
+        self.0.list(repo, path).await
+    }
+    pub(crate) fn cleanup(self) -> Result<()> {
+        self.0.cleanup()
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -870,3 +870,167 @@ fn generated_task_selection_matches_camel_case_wire_contract() {
                 && v["properties"].get("workflow_version_id").is_none())
     );
 }
+
+#[tokio::test]
+async fn chat_http_is_authenticated_scoped_and_readonly() {
+    use atm_application::{
+        catalog::{CreateProject, RepositoryInput},
+        chat::ChatSend,
+        definitions::{AgentConfig, DEVELOPER_POLICY},
+        settings::{ProviderInput, ProviderKind},
+    };
+    let t = tempdir().unwrap();
+    let dir = DataDirectory::open(&t.path().join("data")).unwrap();
+    let db = Database::open(dir.path()).await.unwrap();
+    let project = db
+        .create_project(
+            CreateProject {
+                name: "Chat fixture".into(),
+            },
+            "cp",
+        )
+        .await
+        .unwrap();
+    let source = t.path().join("repo");
+    git_repo(&source);
+    let repo = db
+        .create_repository(
+            &project.id,
+            RepositoryInput {
+                name: "Repo".into(),
+                path: source.to_str().unwrap().into(),
+                default_branch: "main".into(),
+                checks: vec![],
+            },
+            "cr",
+        )
+        .await
+        .unwrap();
+    let provider = db
+        .create_provider(
+            ProviderInput {
+                name: "Fixture".into(),
+                kind: ProviderKind::Openai,
+                endpoint: "https://api.openai.com/v1".into(),
+                model: "gpt-5.2".into(),
+            },
+            "cpv",
+        )
+        .await
+        .unwrap();
+    let agent = db
+        .create_agent(
+            AgentConfig {
+                name: "Developer".into(),
+                provider_id: provider.id,
+                model: "gpt-5.2".into(),
+                system_prompt: "fixture".into(),
+                skill_version_ids: vec![],
+                tool_policy_id: DEVELOPER_POLICY.into(),
+                timeout_seconds: 60,
+            },
+            "ca",
+        )
+        .await
+        .unwrap()
+        .latest_version;
+    let c = Client::new(db.clone()).await;
+    let unauth = c
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/chat/sessions")
+                .header("host", "127.0.0.1:9913")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+    let body = json!({"projectId":project.id,"repositoryIds":[repo.id],"agentVersionId":agent.id});
+    let bad = c
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/chat/sessions")
+                .header("host", "127.0.0.1:9913")
+                .header("origin", "http://127.0.0.1:9913")
+                .header("cookie", &c.cookie)
+                .header("content-type", "application/json")
+                .header("idempotency-key", "bad")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 403);
+    let (status, session) = c
+        .call("POST", "/chat/sessions", body.clone(), Some("chat-http"))
+        .await;
+    assert_eq!(status, 201, "{session}");
+    let id = session["id"].as_str().unwrap();
+    let (status, replay) = c
+        .call("POST", "/chat/sessions", body, Some("chat-http"))
+        .await;
+    assert_eq!(status, 201);
+    assert_eq!(replay["id"], id);
+    let (status, _) = c
+        .call(
+            "POST",
+            &format!("/chat/sessions/{id}/messages"),
+            json!({"text":"read"}),
+            Some("no-runtime"),
+        )
+        .await;
+    assert_eq!(status, 503);
+    let (status, empty) = c
+        .call(
+            "GET",
+            &format!("/chat/sessions/{id}/messages"),
+            Value::Null,
+            None,
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert!(empty["items"].as_array().unwrap().is_empty());
+    // Explicit test fixture is only invoked through the trusted DB test path,
+    // never the production chat HTTP endpoint.
+    let job = db
+        .start_chat_job(
+            id,
+            ChatSend {
+                text: "inspect".into(),
+            },
+            "chat-fixture",
+            true,
+        )
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if db.get_chat_job(&job.id).await.unwrap().status == "SUCCEEDED" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let (status, detail) = c
+        .call("GET", &format!("/jobs/{}", job.id), Value::Null, None)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(detail["chatSessionId"], id);
+    assert_eq!(detail["status"], "SUCCEEDED");
+    assert!(detail.get("taskId").is_none());
+    let (status, history) = c
+        .call(
+            "GET",
+            &format!("/chat/sessions/{id}/messages"),
+            Value::Null,
+            None,
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(history["items"].as_array().unwrap().len(), 2);
+    assert_eq!(sqlx_count(&db, "SELECT count(*) FROM tasks").await, 0);
+}

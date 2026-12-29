@@ -205,12 +205,15 @@ CREATE UNIQUE INDEX one_active_chat_job ON jobs(chat_session_id)
 CREATE TABLE chat_sessions (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
   agent_version_id TEXT NOT NULL REFERENCES agent_versions(id),
-  selected_repos_json TEXT NOT NULL CHECK(json_valid(selected_repos_json)), created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  selected_repos_json TEXT NOT NULL CHECK(json_valid(selected_repos_json)), created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  scope_hash TEXT CHECK(scope_hash IS NULL OR length(scope_hash)=64)
 );
 CREATE TABLE chat_messages (
   id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES chat_sessions(id),
   sequence INTEGER NOT NULL, role TEXT NOT NULL CHECK(role IN ('user','assistant','system')),
-  content TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(session_id,sequence)
+  content TEXT NOT NULL, created_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'completed' CHECK(status IN ('pending','completed','failed','cancelled','interrupted')),
+  job_id TEXT REFERENCES jobs(id), UNIQUE(session_id,sequence)
 );
 CREATE TABLE settings (
   key TEXT PRIMARY KEY, value_json TEXT NOT NULL CHECK(json_valid(value_json)),
@@ -360,3 +363,22 @@ WHEN NEW.runtime_kind!=OLD.runtime_kind OR NEW.kind!=OLD.kind OR NEW.task_id IS 
  OR (NEW.runtime_kind='pi' AND NEW.status='SUCCEEDED' AND (NEW.launch_intent!=1 OR NEW.runtime_identity_json IS NULL OR NEW.cancel_requested!=0))
  OR (NEW.runtime_kind='pi' AND NEW.status='CANCELLED' AND NEW.cancel_requested!=1)
 BEGIN SELECT RAISE(ABORT,'runtime job fence violated'); END;
+
+CREATE UNIQUE INDEX chat_message_job_role ON chat_messages(job_id,role) WHERE job_id IS NOT NULL;
+CREATE INDEX chat_session_updated ON chat_sessions(updated_at DESC,id);
+CREATE TRIGGER chat_session_scope_immutable BEFORE UPDATE ON chat_sessions
+WHEN NEW.project_id!=OLD.project_id OR NEW.agent_version_id!=OLD.agent_version_id OR NEW.selected_repos_json!=OLD.selected_repos_json OR NEW.created_at!=OLD.created_at OR NEW.scope_hash IS NOT OLD.scope_hash
+BEGIN SELECT RAISE(ABORT,'chat scope immutable'); END;
+CREATE TRIGGER chat_message_job_insert BEFORE INSERT ON chat_messages
+WHEN NEW.job_id IS NULL OR NOT EXISTS(SELECT 1 FROM jobs j WHERE j.id=NEW.job_id AND j.kind='chat' AND j.chat_session_id=NEW.session_id AND j.status='QUEUED')
+ OR (NEW.role='user' AND (NEW.status!='completed' OR length(trim(NEW.content))=0))
+ OR (NEW.role='assistant' AND (NEW.status!='pending' OR NEW.content!=''))
+ OR NEW.role NOT IN ('user','assistant')
+BEGIN SELECT RAISE(ABORT,'invalid chat message/job'); END;
+CREATE TRIGGER chat_message_immutable BEFORE UPDATE ON chat_messages
+WHEN NEW.id!=OLD.id OR NEW.session_id!=OLD.session_id OR NEW.sequence!=OLD.sequence OR NEW.role!=OLD.role OR NEW.job_id IS NOT OLD.job_id OR NEW.created_at!=OLD.created_at
+ OR (OLD.role!='assistant' OR OLD.status!='pending')
+ OR NEW.status='pending'
+ OR (NEW.status='completed' AND (length(trim(NEW.content))=0 OR NOT EXISTS(SELECT 1 FROM jobs j WHERE j.id=NEW.job_id AND j.status='SUCCEEDED' AND j.stopped_confirmed=1)))
+ OR (NEW.status!='completed' AND (NEW.content!='' OR NOT EXISTS(SELECT 1 FROM jobs j WHERE j.id=NEW.job_id AND lower(j.status)=NEW.status)))
+BEGIN SELECT RAISE(ABORT,'chat message immutable or unconfirmed'); END;
