@@ -1186,3 +1186,222 @@ async fn broker_read_only_policies_and_workspace_root_fence() {
     );
     assert_eq!(std::fs::read(w.join("sentinel")).unwrap(), b"replacement");
 }
+
+async fn check_fixture(
+    f: &Fixture,
+    script: &str,
+    timeout: i64,
+) -> (atm_infrastructure::scheduler::Claim, String, String, String) {
+    use atm_application::{
+        catalog::{CheckInput, PatchRepository},
+        definitions::{OnFail, RetryPolicy, StepKind, WorkflowSpec, WorkflowStep},
+    };
+    for i in [0, 1] {
+        let root = f.temp.path().join(format!("repo{i}"));
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::create_dir(root.join("src2")).unwrap();
+        std::fs::write(root.join("src/ok"), b"visible").unwrap();
+        std::fs::write(root.join("src2/secret"), b"not approved").unwrap();
+        git(&root, &["add", "."]);
+        commit(&root, "check fixture");
+    }
+    let orig = f.db.get_repository(&f.repos[0]).await.unwrap().item;
+    let repo =
+        f.db.patch_repository(
+            &orig.id,
+            PatchRepository {
+                name: orig.name,
+                path: orig.canonical_path,
+                default_branch: orig.default_branch,
+                revision: orig.revision,
+                checks: vec![
+                    CheckInput {
+                        id: None,
+                        argv: vec!["sh".into(), "-c".into(), script.into()],
+                        cwd_relative: "src".into(),
+                        timeout_seconds: timeout,
+                        expected_exit_code: 0,
+                        required: true,
+                    },
+                    CheckInput {
+                        id: None,
+                        argv: vec!["true".into()],
+                        cwd_relative: "src".into(),
+                        timeout_seconds: 10,
+                        expected_exit_code: 0,
+                        required: false,
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    let check = repo.checks[0].id.clone();
+    let other = repo.checks[1].id.clone();
+    let workflow =
+        f.db.create_workflow(
+            WorkflowSpec {
+                name: "Approved check".into(),
+                steps: vec![
+                    WorkflowStep {
+                        id: "check".into(),
+                        name: "Check".into(),
+                        kind: StepKind::Check,
+                        agent_version_id: None,
+                        check_ids: vec![check.clone()],
+                        depends_on: vec![],
+                        required: true,
+                        timeout_seconds: timeout,
+                        on_fail: OnFail::Fail,
+                    },
+                    WorkflowStep {
+                        id: "verify".into(),
+                        name: "Verify".into(),
+                        kind: StepKind::VerifyGoal,
+                        agent_version_id: None,
+                        check_ids: vec![],
+                        depends_on: vec!["check".into()],
+                        required: true,
+                        timeout_seconds: 60,
+                        on_fail: OnFail::Fail,
+                    },
+                ],
+                retry_policy: RetryPolicy {
+                    max_transient_retries: 0,
+                    max_fix_rounds: 0,
+                },
+                manual_acceptance: true,
+                repair_agent_version_id: None,
+            },
+            "check-workflow",
+        )
+        .await
+        .unwrap();
+    let t =
+        f.db.create_task(
+            TaskCreate {
+                title: "check".into(),
+                instructions: "Verify approved files".into(),
+                project_id: f.project.clone(),
+                repository_ids: vec![f.repos[0].clone(), f.repos[1].clone()],
+                execution: ExecutionSelection::Workflow {
+                    workflow_version_id: workflow.latest_version.id,
+                },
+                priority: Priority::High,
+                start_mode: StartMode::Auto,
+            },
+            "check-task",
+        )
+        .await
+        .unwrap();
+    let j =
+        f.db.start_goal_job(&t.id, 1, None, None, "check-job", true)
+            .await
+            .unwrap();
+    for _ in 0..250 {
+        let j = f.db.get_goal_job(&j.id).await.unwrap();
+        if j.status == "SUCCEEDED" {
+            break;
+        }
+        assert!(matches!(j.status.as_str(), "QUEUED" | "RUNNING"), "{j:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let mut goal = f.db.get_goal_version(&t.id, 1).await.unwrap().envelope.goal;
+    goal.constraints = vec![];
+    for scope in &mut goal.scope {
+        scope.allowed_prefixes = vec!["src".into()]
+    }
+    f.db.edit_goal(
+        &t.id,
+        EditGoal {
+            revision: 3,
+            base_version: 1,
+            goal,
+        },
+        "check-edit",
+    )
+    .await
+    .unwrap();
+    let v = f.db.get_goal_version(&t.id, 2).await.unwrap();
+    f.db.approve_goal(
+        &t.id,
+        ApproveGoal {
+            revision: 4,
+            version: 2,
+            hash: v.hash,
+        },
+        "check-approve",
+    )
+    .await
+    .unwrap();
+    let c =
+        f.db.claim_next(Utc::now() + Duration::seconds(1))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        f.db.provision_claim(&c.id, &c.claim_token).await.unwrap(),
+        atm_infrastructure::workspace::ProvisionOutcome::Ready
+    );
+    sqlx::query("UPDATE executions SET status='RUNNING' WHERE id=?")
+        .bind(&c.id)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    let step = atm_domain::Id::new().to_string();
+    sqlx::query("INSERT INTO step_runs(id,execution_id,step_id,attempt,kind,status) VALUES(?,?,'check',1,'check','RUNNING')").bind(&step).bind(&c.id).execute(f.db.pool()).await.unwrap();
+    (c, step, check, other)
+}
+#[tokio::test]
+async fn check_snapshot_only_approved_scope_and_exact_command_and_restart() {
+    let f = Fixture::new().await;
+    let (c, step, check, other) = check_fixture(&f, "test -f ok", 10).await;
+    assert!(
+        f.db.prepare_approved_check(&c.id, &c.claim_token, &step, &other)
+            .await
+            .is_err()
+    );
+    assert!(
+        f.db.prepare_approved_check(&c.id, "wrong", &step, &check)
+            .await
+            .is_err()
+    );
+    let p =
+        f.db.prepare_approved_check(&c.id, &c.claim_token, &step, &check)
+            .await
+            .unwrap();
+    assert_eq!(p.spec.argv, vec!["sh", "-c", "test -f ok"]);
+    assert_eq!(p.spec.cwd_relative, "src");
+    assert_eq!(p.snapshot_digest.len(), 64);
+    for rid in &f.repos[..2] {
+        let root = p.snapshot_path.join(rid);
+        assert_eq!(std::fs::read(root.join("src/ok")).unwrap(), b"visible");
+        assert!(!root.join("src2").exists());
+        assert!(!root.join(".git").exists());
+    }
+    f.db.verify_prepared_check(&p).await.unwrap();
+    std::fs::write(
+        c.repositories[0].workspace_path.join("src/ok"),
+        b"candidate changed later",
+    )
+    .unwrap();
+    f.db.verify_prepared_check(&p).await.unwrap(); // frozen snapshot unaffected; final verifier compares candidate digest
+    assert!(
+        f.db.prepare_approved_check(&c.id, &c.claim_token, &step, &check)
+            .await
+            .is_err()
+    );
+    std::fs::write(p.snapshot_path.join(&f.repos[0]).join("src/ok"), b"bad").unwrap();
+    assert!(f.db.verify_prepared_check(&p).await.is_err());
+    f.db.close().await;
+    let db = Database::open(f.dir.path()).await.unwrap();
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM sandbox_jobs WHERE status='INTERRUPTED' AND stopped_confirmed=0"
+        )
+        .await,
+        1
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM repo_locks").await, 2);
+}

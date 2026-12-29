@@ -396,3 +396,248 @@ fn read_leaf(dir: &OwnedFd, name: &str) -> Result<(FileData, Stat)> {
         after,
     ))
 }
+
+// Internal check snapshot reader, under the manager gate. Unlike model reads it
+// streams up to the aggregate workspace limit without exporting host paths.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ManifestEntry {
+    pub repository_id: String,
+    pub path: String,
+    pub mode: String,
+    pub bytes: u64,
+    pub sha256: Option<String>,
+}
+pub(crate) struct SnapshotBudget {
+    pub entries: Vec<ManifestEntry>,
+    pub bytes: u64,
+}
+impl SnapshotBudget {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: vec![],
+            bytes: 0,
+        }
+    }
+    fn push(&mut self, entry: ManifestEntry) -> Result<()> {
+        if self.entries.len() >= 100_000 {
+            return Err(BrokerError::LimitExceeded);
+        }
+        self.entries.push(entry);
+        Ok(())
+    }
+}
+impl ScopedRoot {
+    pub(crate) fn snapshot(
+        &self,
+        repo: &str,
+        dest: &Path,
+        budget: &mut SnapshotBudget,
+    ) -> Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dest)
+            .map_err(|_| BrokerError::Unavailable)?;
+        budget.push(ManifestEntry {
+            repository_id: repo.into(),
+            path: ".".into(),
+            mode: "040000".into(),
+            bytes: 0,
+            sha256: None,
+        })?;
+        self.copy_dir(&self.root, repo, ".", Some(dest), budget, (0, true))
+    }
+    fn copy_dir(
+        &self,
+        dir: &OwnedFd,
+        repo: &str,
+        relative: &str,
+        dest: Option<&Path>,
+        budget: &mut SnapshotBudget,
+        walk: (usize, bool),
+    ) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+        let (depth, skip_root_git) = walk;
+        if depth >= 64 {
+            return Err(BrokerError::LimitExceeded);
+        }
+        let names = scan(dir)?;
+        let mut aliases = std::collections::HashMap::<String, usize>::new();
+        for name in &names {
+            *aliases.entry(portable_alias(name)).or_default() += 1;
+        }
+        for name in names {
+            // The single manager-created worktree pointer is never copied.
+            if skip_root_git && relative == "." && name == ".git" {
+                continue;
+            }
+            let path = if relative == "." {
+                name.clone()
+            } else {
+                format!("{relative}/{name}")
+            };
+            if !visible(&self.prefixes, &path) {
+                continue;
+            }
+            if !safe_component(&name)
+                || aliases.get(&portable_alias(&name)).copied() != Some(1)
+                || !valid_relative(&path)
+            {
+                return denied();
+            }
+            let st = lookup(dir, &name)?.ok_or(BrokerError::Conflict)?;
+            let target = dest.map(|d| d.join(&name));
+            if owned_dir(&st) {
+                let next = open_dir(dir, &name)?;
+                if let Some(target) = &target {
+                    std::fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(target)
+                        .map_err(|_| BrokerError::Unavailable)?;
+                }
+                budget.push(ManifestEntry {
+                    repository_id: repo.into(),
+                    path: path.clone(),
+                    mode: "040000".into(),
+                    bytes: 0,
+                    sha256: None,
+                })?;
+                self.copy_dir(
+                    &next,
+                    repo,
+                    &path,
+                    target.as_deref(),
+                    budget,
+                    (depth + 1, skip_root_git),
+                )?;
+                let current = lookup(dir, &name)?.ok_or(BrokerError::Conflict)?;
+                if !owned_dir(&current) || !same(&st, &current) {
+                    return Err(BrokerError::Conflict);
+                }
+                continue;
+            }
+            if !owned_file(&st) || !inside(&self.prefixes, &path) {
+                return denied();
+            }
+            let size = u64::try_from(st.st_size).map_err(|_| BrokerError::LimitExceeded)?;
+            budget.bytes = budget
+                .bytes
+                .checked_add(size)
+                .filter(|n| *n <= 1024 * 1024 * 1024)
+                .ok_or(BrokerError::LimitExceeded)?;
+            let fd =
+                fs::openat(dir, name.as_str(), regular_flags(), Mode::empty()).map_err(io_error)?;
+            let actual = fs::fstat(&fd).map_err(io_error)?;
+            if !owned_file(&actual) || !same(&st, &actual) || st.st_size != actual.st_size {
+                return Err(BrokerError::Conflict);
+            }
+            let mut input = File::from(fd);
+            let initial = input.metadata().map_err(|_| BrokerError::Unavailable)?;
+            let executable = actual.st_mode & 0o111 != 0;
+            let mut out = target
+                .map(|p| {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(if executable { 0o700 } else { 0o600 })
+                        .open(p)
+                })
+                .transpose()
+                .map_err(|_| BrokerError::Unavailable)?;
+            let mut hasher = Sha256::new();
+            let mut copied = 0u64;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = input.read(&mut buf).map_err(|_| BrokerError::Unavailable)?;
+                if n == 0 {
+                    break;
+                }
+                copied = copied
+                    .checked_add(n as u64)
+                    .filter(|n| *n <= size)
+                    .ok_or(BrokerError::Conflict)?;
+                hasher.update(&buf[..n]);
+                if let Some(out) = out.as_mut() {
+                    out.write_all(&buf[..n])
+                        .map_err(|_| BrokerError::Unavailable)?;
+                }
+            }
+            if let Some(out) = out {
+                out.sync_all().map_err(|_| BrokerError::Unavailable)?;
+            }
+            let after = input.metadata().map_err(|_| BrokerError::Unavailable)?;
+            let current = lookup(dir, &name)?.ok_or(BrokerError::Conflict)?;
+            if copied != size
+                || initial.len() != size
+                || after.len() != size
+                || initial.mtime() != after.mtime()
+                || initial.mtime_nsec() != after.mtime_nsec()
+                || initial.ctime() != after.ctime()
+                || initial.ctime_nsec() != after.ctime_nsec()
+                || !owned_file(&current)
+                || !same(&st, &current)
+            {
+                return Err(BrokerError::Conflict);
+            }
+            budget.push(ManifestEntry {
+                repository_id: repo.into(),
+                path,
+                mode: if executable { "100755" } else { "100644" }.into(),
+                bytes: size,
+                sha256: Some(format!("{:x}", hasher.finalize())),
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Re-hash the exact readonly snapshot immediately before mounting. Extra entries,
+/// symlinks, hardlinks, any .git alias, or root replacement are rejected.
+pub(crate) fn verify_manifest(
+    snapshot: &Path,
+    expected_key: &str,
+    repos: &[String],
+) -> Result<SnapshotBudget> {
+    let parent = fs::open(snapshot, directory_flags(), Mode::empty()).map_err(io_error)?;
+    let st = fs::fstat(&parent).map_err(io_error)?;
+    if !owned_dir(&st) || key(&st) != expected_key {
+        return denied();
+    }
+    let mut actual = scan(&parent)?;
+    actual.sort();
+    let mut expected = repos.to_vec();
+    expected.sort();
+    if actual != expected {
+        return denied();
+    }
+    let mut budget = SnapshotBudget::new();
+    for repo in repos {
+        let root = open_dir(&parent, repo)?;
+        let staging =
+            fs::openat(&parent, ".", directory_flags(), Mode::empty()).map_err(io_error)?;
+        let scoped = ScopedRoot {
+            root,
+            staging,
+            prefixes: vec![".".into()],
+        };
+        budget.push(ManifestEntry {
+            repository_id: repo.clone(),
+            path: ".".into(),
+            mode: "040000".into(),
+            bytes: 0,
+            sha256: None,
+        })?;
+        scoped.copy_dir(&scoped.root, repo, ".", None, &mut budget, (0, false))?;
+    }
+    if key(&fs::fstat(&parent).map_err(io_error)?) != expected_key {
+        return denied();
+    }
+    budget.entries.sort_by(|a, b| {
+        a.repository_id
+            .cmp(&b.repository_id)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    Ok(budget)
+}

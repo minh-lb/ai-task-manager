@@ -85,9 +85,9 @@ struct Authorized {
     policy: ToolPolicySpec,
     envelope: GoalEnvelope,
 }
-struct RepoAccess {
-    key: String,
-    prefixes: Vec<String>,
+pub(crate) struct RepoAccess {
+    pub key: String,
+    pub prefixes: Vec<String>,
 }
 #[derive(Clone)]
 pub struct ToolBroker {
@@ -97,16 +97,20 @@ pub struct ToolBroker {
     step_run: String,
     binding: Binding,
 }
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     id.parse::<Id>().is_ok_and(|i| i.to_string() == id)
 }
-async fn authorize(
+pub(crate) struct ExecutionAuthority {
+    pub task_id: String,
+    pub goal_hash: String,
+    pub envelope: GoalEnvelope,
+}
+pub(crate) async fn authorize_execution(
     tx: &mut Transaction<'_, Sqlite>,
     execution: &str,
     claim: &str,
-    step: &str,
-) -> Result<Authorized> {
-    let row=sqlx::query("SELECT e.task_id,e.goal_id,e.goal_hash,e.snapshot_json,e.status,s.step_id,s.attempt,s.fix_round,s.agent_version_id FROM executions e JOIN step_runs s ON s.execution_id=e.id WHERE e.id=? AND e.claim_token=? AND e.status IN ('RUNNING','VERIFYING','FIXING') AND e.stopped_confirmed=0 AND e.provisioned_at IS NOT NULL AND e.provisioning_token IS NOT NULL AND s.id=? AND s.status='RUNNING' AND s.kind='agent'").bind(execution).bind(claim).bind(step).fetch_optional(&mut **tx).await?.ok_or(BrokerError::ScopeDenied)?;
+) -> Result<ExecutionAuthority> {
+    let row=sqlx::query("SELECT task_id,goal_id,goal_hash,snapshot_json,status FROM executions WHERE id=? AND claim_token=? AND status IN ('RUNNING','VERIFYING','FIXING') AND stopped_confirmed=0 AND provisioned_at IS NOT NULL AND provisioning_token IS NOT NULL").bind(execution).bind(claim).fetch_optional(&mut **tx).await?.ok_or(BrokerError::ScopeDenied)?;
     let task_id: String = row.try_get("task_id")?;
     let goal_id: String = row.try_get("goal_id")?;
     let goal_hash: String = row.try_get("goal_hash")?;
@@ -148,6 +152,45 @@ async fn authorize(
     {
         return Err(BrokerError::ScopeDenied);
     }
+    let owned:i64=sqlx::query_scalar("SELECT count(*) FROM execution_repositories r JOIN repo_locks l ON l.execution_id=r.execution_id AND l.common_dir_key=r.common_dir_key WHERE r.execution_id=? AND r.provisioning_status='CREATED' AND r.workspace_key IS NOT NULL AND l.claim_token=?").bind(execution).bind(claim).fetch_one(&mut **tx).await?;
+    if envelope.repositories.is_empty() || owned != envelope.repositories.len() as i64 {
+        return Err(BrokerError::ScopeDenied);
+    }
+    for repo in &envelope.repositories {
+        let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM execution_repositories r JOIN repo_locks l ON l.execution_id=r.execution_id AND l.common_dir_key=r.common_dir_key WHERE r.execution_id=? AND r.repository_id=? AND r.canonical_path=? AND r.common_dir_key=? AND r.source_branch=? AND r.base_commit=? AND r.provisioning_status='CREATED' AND r.workspace_key IS NOT NULL AND l.claim_token=?)")
+            .bind(execution).bind(&repo.repository_id).bind(&repo.canonical_path).bind(&repo.common_dir_key).bind(&repo.source_branch).bind(&repo.base_commit).bind(claim).fetch_one(&mut **tx).await?;
+        if exists != 1 {
+            return Err(BrokerError::ScopeDenied);
+        }
+    }
+    let total: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM repo_locks WHERE execution_id=? AND claim_token=?",
+    )
+    .bind(execution)
+    .bind(claim)
+    .fetch_one(&mut **tx)
+    .await?;
+    if total != owned {
+        return Err(BrokerError::ScopeDenied);
+    }
+    Ok(ExecutionAuthority {
+        task_id,
+        goal_hash,
+        envelope,
+    })
+}
+async fn authorize(
+    tx: &mut Transaction<'_, Sqlite>,
+    execution: &str,
+    claim: &str,
+    step: &str,
+) -> Result<Authorized> {
+    let ExecutionAuthority {
+        task_id,
+        goal_hash,
+        envelope,
+    } = authorize_execution(tx, execution, claim).await?;
+    let row=sqlx::query("SELECT step_id,attempt,fix_round,agent_version_id FROM step_runs WHERE execution_id=? AND id=? AND status='RUNNING' AND kind='agent'").bind(execution).bind(step).fetch_optional(&mut **tx).await?.ok_or(BrokerError::ScopeDenied)?;
     let step_id: String = row.try_get("step_id")?;
     let agent_id: String = row.try_get("agent_version_id")?;
     let attempt: i64 = row.try_get("attempt")?;
@@ -195,17 +238,6 @@ async fn authorize(
     {
         return Err(BrokerError::ScopeDenied);
     }
-    let owned:i64=sqlx::query_scalar("SELECT count(*) FROM execution_repositories r JOIN repo_locks l ON l.execution_id=r.execution_id AND l.common_dir_key=r.common_dir_key WHERE r.execution_id=? AND r.provisioning_status='CREATED' AND r.workspace_key IS NOT NULL AND l.claim_token=?").bind(execution).bind(claim).fetch_one(&mut **tx).await?;
-    if envelope.repositories.is_empty() || owned != envelope.repositories.len() as i64 {
-        return Err(BrokerError::ScopeDenied);
-    }
-    for repo in &envelope.repositories {
-        let exists:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM execution_repositories r JOIN repo_locks l ON l.execution_id=r.execution_id AND l.common_dir_key=r.common_dir_key WHERE r.execution_id=? AND r.repository_id=? AND r.canonical_path=? AND r.common_dir_key=? AND r.source_branch=? AND r.base_commit=? AND r.provisioning_status='CREATED' AND r.workspace_key IS NOT NULL AND l.claim_token=?)")
-            .bind(execution).bind(&repo.repository_id).bind(&repo.canonical_path).bind(&repo.common_dir_key).bind(&repo.source_branch).bind(&repo.base_commit).bind(claim).fetch_one(&mut **tx).await?;
-        if exists != 1 {
-            return Err(BrokerError::ScopeDenied);
-        }
-    }
     Ok(Authorized {
         binding: Binding {
             task_id,
@@ -222,24 +254,22 @@ async fn authorize(
         envelope,
     })
 }
-async fn repository(
+pub(crate) async fn repository(
     tx: &mut Transaction<'_, Sqlite>,
-    auth: &Authorized,
+    envelope: &GoalEnvelope,
     execution: &str,
     repo: &str,
     data: &std::path::Path,
 ) -> Result<RepoAccess> {
     if !valid_id(repo)
-        || !auth
-            .envelope
+        || !envelope
             .repositories
             .iter()
             .any(|r| r.repository_id == repo)
     {
         return Err(BrokerError::ScopeDenied);
     }
-    let scope = auth
-        .envelope
+    let scope = envelope
         .goal
         .scope
         .iter()
@@ -301,7 +331,14 @@ impl ToolBroker {
         {
             return Err(BrokerError::ScopeDenied);
         }
-        let access = repository(&mut tx, &auth, &self.execution, repo, &self.db.data_root).await?;
+        let access = repository(
+            &mut tx,
+            &auth.envelope,
+            &self.execution,
+            repo,
+            &self.db.data_root,
+        )
+        .await?;
         tx.commit().await?;
         if let Some((path, bytes)) = mutation {
             crate::broker_fs::validate_mutation(&access.prefixes, path)?;
@@ -376,4 +413,82 @@ impl ToolBroker {
         })
         .await
     }
+}
+
+pub(crate) async fn authorize_check(
+    tx: &mut Transaction<'_, Sqlite>,
+    execution: &str,
+    claim: &str,
+    step: &str,
+    check: &str,
+) -> Result<(ExecutionAuthority, atm_application::catalog::CheckSpec)> {
+    let auth = authorize_execution(tx, execution, claim).await?;
+    let s=sqlx::query("SELECT step_id,kind,attempt,fix_round,agent_version_id FROM step_runs WHERE execution_id=? AND id=? AND status='RUNNING'").bind(execution).bind(step).fetch_optional(&mut **tx).await?.ok_or(BrokerError::ScopeDenied)?;
+    let step_id: String = s.try_get("step_id")?;
+    let kind: String = s.try_get("kind")?;
+    let attempt: i64 = s.try_get("attempt")?;
+    let round: i64 = s.try_get("fix_round")?;
+    let agent: Option<String> = s.try_get("agent_version_id")?;
+    let running: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM step_runs WHERE execution_id=? AND status='RUNNING'",
+    )
+    .bind(execution)
+    .fetch_one(&mut **tx)
+    .await?;
+    if attempt < 1 || round < 0 || running != 1 {
+        return Err(BrokerError::ScopeDenied);
+    }
+    if kind == "check" {
+        if agent.is_some()
+            || !auth.envelope.execution.steps.iter().any(|s| {
+                s.id == step_id
+                    && s.kind == StepKind::Check
+                    && s.agent_version_id.is_none()
+                    && s.check_ids.iter().any(|c| c == check)
+            })
+        {
+            return Err(BrokerError::ScopeDenied);
+        }
+    } else if kind == "agent" {
+        let agent_auth = authorize(tx, execution, claim, step).await?;
+        if !agent_auth.policy.approved_checks || agent_auth.policy.write_approved_scope {
+            return Err(BrokerError::ScopeDenied);
+        }
+    } else {
+        return Err(BrokerError::ScopeDenied);
+    }
+    let mut found = auth
+        .envelope
+        .repositories
+        .iter()
+        .flat_map(|r| {
+            r.checks
+                .iter()
+                .filter(move |c| c.repository_id == r.repository_id)
+        })
+        .filter(|c| c.id == check);
+    let spec = found.next().cloned().ok_or(BrokerError::ScopeDenied)?;
+    if found.next().is_some()
+        || spec.argv.is_empty()
+        || spec.expected_exit_code != 0
+        || !(1..=7200).contains(&spec.timeout_seconds)
+    {
+        return Err(BrokerError::ScopeDenied);
+    }
+    let scope = auth
+        .envelope
+        .goal
+        .scope
+        .iter()
+        .find(|r| r.repository_id == spec.repository_id)
+        .ok_or(BrokerError::ScopeDenied)?;
+    if !atm_application::catalog::valid_relative(&spec.cwd_relative)
+        || !scope
+            .allowed_prefixes
+            .iter()
+            .any(|p| atm_application::goals::prefix_contains(p, &spec.cwd_relative))
+    {
+        return Err(BrokerError::ScopeDenied);
+    }
+    Ok((auth, spec))
 }

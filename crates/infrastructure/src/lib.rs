@@ -151,6 +151,9 @@ impl Database {
         db.interrupt_uncertain_executions()
             .await
             .map_err(|_| DbError::ExecutionRecovery)?;
+        db.interrupt_sandbox_jobs()
+            .await
+            .map_err(|_| DbError::ExecutionRecovery)?;
         Ok(db)
     }
     pub fn pool(&self) -> &SqlitePool {
@@ -258,6 +261,7 @@ pub mod broker;
 mod broker_fs;
 pub mod goal_material;
 pub mod goal_versions;
+pub mod sandbox;
 pub mod scheduler;
 pub mod workspace;
 mod workspace_git;
