@@ -16,9 +16,12 @@ struct Client {
 }
 impl Client {
     async fn new(db: Database) -> Self {
+        Self::with_fixture(db, false).await
+    }
+    async fn with_fixture(db: Database, fixture: bool) -> Self {
         let (state, token) = AppState::new(db, "127.0.0.1:9913".parse().unwrap());
         let mut client = Self {
-            app: router(state),
+            app: router(state.with_dev_fake_goals(fixture)),
             cookie: String::new(),
             csrf: String::new(),
         };
@@ -456,11 +459,386 @@ async fn task_creation_is_atomic_scoped_idempotent_and_cannot_run() {
         sqlx_count(&db, "SELECT count(*) FROM queue_entries").await,
         0
     );
+    let generate_path = format!("{path}/goal/generate");
+    assert_eq!(
+        c.call(
+            "POST",
+            &generate_path,
+            json!({"revision":1}),
+            Some("unavailable")
+        )
+        .await
+        .0,
+        503
+    );
+    let fixture = Client::with_fixture(db.clone(), true).await;
+    let (status, job) = fixture
+        .call(
+            "POST",
+            &generate_path,
+            json!({"revision":1}),
+            Some("proposal"),
+        )
+        .await;
+    assert_eq!(status, 202, "{job}");
+    let job_path = format!("/jobs/{}", job["id"].as_str().unwrap());
+    let mut terminal = Value::Null;
+    for _ in 0..200 {
+        terminal = fixture.call("GET", &job_path, Value::Null, None).await.1;
+        if terminal["status"] == "SUCCEEDED" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(terminal["status"], "SUCCEEDED", "{terminal}");
+    assert_eq!(
+        fixture
+            .call(
+                "POST",
+                &generate_path,
+                json!({"revision":1}),
+                Some("proposal")
+            )
+            .await,
+        (202, job)
+    );
+    let (_, version) = fixture
+        .call("GET", &format!("{path}/goals/1"), Value::Null, None)
+        .await;
+    assert_eq!(version["source"], "development_fixture");
+    assert_eq!(version["current"], true);
+    assert_eq!(version["approved"], false);
+    assert!(sqlx::query("INSERT INTO goal_approvals(task_id,goal_id,content_hash,actor,approved_at) VALUES(?,?,?,'operator','2026-01-01')")
+        .bind(task["id"].as_str().unwrap()).bind(version["id"].as_str().unwrap()).bind(version["hash"].as_str().unwrap()).execute(db.pool()).await.is_err());
+
+    assert_eq!(
+        fixture
+            .call(
+                "POST",
+                &format!("{path}/goals/approve"),
+                json!({"revision":3,"version":1,"hash":version["hash"]}),
+                Some("fixture-approval")
+            )
+            .await
+            .0,
+        503
+    );
+    let mut manual = version["envelope"]["goal"].clone();
+    manual["questions"] = json!(["Unresolved?"]);
+    let revise = format!("{path}/goals/revise");
+    let (status, draft) = fixture
+        .call(
+            "POST",
+            &revise,
+            json!({"revision":3,"baseVersion":1,"goal":manual}),
+            Some("revise"),
+        )
+        .await;
+    assert_eq!(status, 200, "{draft}");
+    let (_, v2) = fixture
+        .call("GET", &format!("{path}/goals/2"), Value::Null, None)
+        .await;
+    assert_eq!(v2["source"], "manual");
+    let conflict = fixture
+        .call(
+            "POST",
+            &revise,
+            json!({"revision":4,"baseVersion":2,"feedback":"different command shape"}),
+            Some("revise"),
+        )
+        .await;
+    assert_eq!(conflict.0, 409);
+    assert_eq!(conflict.1["error"]["code"], "IDEMPOTENCY_CONFLICT");
+
+    let approve = format!("{path}/goals/approve");
+    assert_eq!(
+        fixture
+            .call(
+                "POST",
+                &approve,
+                json!({"revision":4,"version":2,"hash":v2["hash"]}),
+                Some("questions")
+            )
+            .await
+            .0,
+        422
+    );
+    manual["questions"] = json!([]);
+    let (status, draft) = fixture
+        .call(
+            "POST",
+            &revise,
+            json!({"revision":4,"baseVersion":2,"goal":manual}),
+            Some("revise-clear"),
+        )
+        .await;
+    assert_eq!(status, 200, "{draft}");
+    let (_, v3) = fixture
+        .call("GET", &format!("{path}/goals/3"), Value::Null, None)
+        .await;
+    let body = json!({"revision":5,"version":3,"hash":v3["hash"]});
+    let (first, second) = tokio::join!(
+        fixture.call("POST", &approve, body.clone(), Some("approved")),
+        fixture.call("POST", &approve, body.clone(), Some("approved"))
+    );
+    let (status, approved) = first;
+    assert_eq!(status, 200, "{approved}");
+    assert_eq!(second, (200, approved.clone()));
+    assert_eq!(approved["status"], "QUEUED");
+    assert_eq!(
+        fixture
+            .call("POST", &approve, body, Some("other-key"))
+            .await
+            .0,
+        409
+    );
+    assert_eq!(
+        sqlx_count(&db, "SELECT count(*) FROM goal_approvals").await,
+        1
+    );
+    assert_eq!(
+        sqlx_count(&db, "SELECT count(*) FROM queue_entries WHERE enabled=0").await,
+        1
+    );
+    let run = format!("{path}/run");
+    let stop = format!("{path}/stop");
+    let retry = format!("{path}/retry");
+    let (status, running_intent) = fixture
+        .call("POST", &run, json!({"revision":6}), Some("enable"))
+        .await;
+    assert_eq!(status, 200, "{running_intent}");
+    assert_eq!(running_intent["status"], "QUEUED");
+    assert_eq!(
+        sqlx_count(&db, "SELECT count(*) FROM queue_entries WHERE enabled=1").await,
+        1
+    );
+    let (status, stopped) = fixture
+        .call("POST", &stop, json!({"revision":7}), Some("stop"))
+        .await;
+    assert_eq!(status, 202, "{stopped}");
+    assert_eq!(stopped["status"], "STOPPED");
+    assert_eq!(
+        sqlx_count(&db, "SELECT count(*) FROM queue_entries").await,
+        0
+    );
+    let (status, requeued) = fixture
+        .call(
+            "POST",
+            &retry,
+            json!({"revision":8}),
+            Some("retry-approved"),
+        )
+        .await;
+    assert_eq!(status, 200, "{requeued}");
+    assert_eq!(requeued["status"], "QUEUED");
+    // Branch drift cannot be silently accepted by Run, Retry or approval.
+    let r = std::process::Command::new("git")
+        .arg("-C")
+        .arg(t.path().join("frontend"))
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "second advance",
+        ])
+        .output()
+        .unwrap();
+    assert!(r.status.success());
+    let (status, error) = fixture
+        .call("POST", &run, json!({"revision":9}), Some("drift"))
+        .await;
+    assert_eq!(status, 409, "{error}");
+    assert_eq!(error["error"]["code"], "MATERIAL_CHANGED");
+    let scope = format!("{path}/scope-revision");
+    let (status,updated)=fixture.call("POST",&scope,json!({"revision":9,"repositoryIds":[repos[1].id],"instructions":"New scope","execution":input["execution"],"feedback":"Only backend"}),Some("scope")).await;
+    assert_eq!(status, 200, "{updated}");
+    assert_eq!(updated["status"], "DRAFT");
+    assert!(updated["currentGoal"].is_null() && updated["effectiveGoal"].is_null());
+    assert_eq!(
+        sqlx_count(&db, "SELECT count(*) FROM queue_entries").await,
+        0
+    );
+    assert_eq!(
+        sqlx_count(&db, "SELECT count(*) FROM goal_approvals").await,
+        1
+    );
+    assert_eq!(sqlx_count(&db, "SELECT count(*) FROM executions").await, 0);
+    let (_, history) = fixture
+        .call("GET", &format!("{path}/goals?limit=2"), Value::Null, None)
+        .await;
+    assert_eq!(history["items"].as_array().unwrap().len(), 2);
+    assert_eq!(history["items"][0]["approved"], true);
+    assert_eq!(history["items"][0]["current"], false);
+    assert_eq!(history["nextCursor"], 2);
+    assert_eq!(
+        fixture
+            .call("GET", &format!("{path}/goals?before=2"), Value::Null, None)
+            .await
+            .1["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // Simulate a persisted read-only job at process exit; startup must not resume it.
+    let auto_id = auto["id"].as_str().unwrap();
+    let abandoned = atm_domain::Id::new().to_string();
+    sqlx::query("INSERT INTO jobs(id,task_id,kind,status,request_json,created_at,updated_at) VALUES(?,?,'goal_generate','RUNNING','{}','2026-01-01','2026-01-01')")
+        .bind(&abandoned).bind(auto_id).execute(db.pool()).await.unwrap();
+    sqlx::query("UPDATE tasks SET status='GENERATING_GOAL',revision=revision+1 WHERE id=?")
+        .bind(auto_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    drop(fixture);
+    let cancelled = atm_domain::Id::new().to_string();
+    sqlx::query("INSERT INTO jobs(id,task_id,kind,status,request_json,created_at,updated_at) VALUES(?,?,'goal_generate','QUEUED','{}','2026-01-01','2026-01-01')")
+        .bind(&cancelled).bind(task["id"].as_str().unwrap()).execute(db.pool()).await.unwrap();
+    sqlx::query("UPDATE tasks SET status='GENERATING_GOAL',revision=revision+1 WHERE id=?")
+        .bind(task["id"].as_str().unwrap())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let (status, cancelled_task) = c
+        .call(
+            "POST",
+            &stop,
+            json!({"revision":11}),
+            Some("cancel-proposal"),
+        )
+        .await;
+    assert_eq!(status, 202, "{cancelled_task}");
+    assert_eq!(cancelled_task["status"], "DRAFT");
+    assert_eq!(
+        c.call("GET", &format!("/jobs/{cancelled}"), Value::Null, None)
+            .await
+            .1["status"],
+        "CANCELLED"
+    );
     assert_eq!(db.integrity().await.unwrap(), "ok");
     drop(c);
     db.close().await;
     let db = Database::open(dir.path()).await.unwrap();
-    let c = Client::new(db).await;
+    let c = Client::new(db.clone()).await;
+    assert_eq!(
+        c.call("GET", &format!("/jobs/{abandoned}"), Value::Null, None)
+            .await
+            .1["status"],
+        "INTERRUPTED"
+    );
+    assert_eq!(
+        db.get_task(auto_id).await.unwrap().item.status,
+        atm_application::tasks::TaskStatus::Draft
+    );
+    let fixture = Client::with_fixture(db.clone(), true).await;
+    let auto_path = format!("/tasks/{auto_id}");
+    let (status, new_job) = fixture
+        .call(
+            "POST",
+            &format!("{auto_path}/goal/generate"),
+            json!({"revision":3}),
+            Some("new-after-restart"),
+        )
+        .await;
+    assert_eq!(status, 202, "{new_job}");
+    let new_jid = new_job["id"].as_str().unwrap();
+    for _ in 0..200 {
+        let job = fixture
+            .call("GET", &format!("/jobs/{new_jid}"), Value::Null, None)
+            .await
+            .1;
+        if job["status"] == "SUCCEEDED" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let (_, draft) = fixture
+        .call("GET", &format!("{auto_path}/goals/1"), Value::Null, None)
+        .await;
+    assert_eq!(draft["source"], "development_fixture");
+    let (status, manual_draft) = fixture
+        .call(
+            "POST",
+            &format!("{auto_path}/goals/revise"),
+            json!({"revision":5,"baseVersion":1,"goal":draft["envelope"]["goal"]}),
+            Some("auto-manual"),
+        )
+        .await;
+    assert_eq!(status, 200, "{manual_draft}");
+    let (_, draft) = fixture
+        .call("GET", &format!("{auto_path}/goals/2"), Value::Null, None)
+        .await;
+    let approve_path = format!("{auto_path}/goals/approve");
+    let wrong = fixture
+        .call(
+            "POST",
+            &approve_path,
+            json!({"revision":6,"version":2,"hash":"a".repeat(64)}),
+            Some("wrong-hash"),
+        )
+        .await;
+    assert_eq!(wrong.0, 409);
+    assert_eq!(wrong.1["error"]["code"], "GOAL_STALE");
+    let r = std::process::Command::new("git")
+        .arg("-C")
+        .arg(t.path().join("frontend"))
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "third advance",
+        ])
+        .output()
+        .unwrap();
+    assert!(r.status.success());
+    let drift = fixture
+        .call(
+            "POST",
+            &approve_path,
+            json!({"revision":6,"version":2,"hash":draft["hash"]}),
+            Some("stale-hash"),
+        )
+        .await;
+    assert_eq!(drift.0, 409);
+    assert_eq!(drift.1["error"]["code"], "MATERIAL_CHANGED");
+    assert_eq!(
+        sqlx_count(&db, "SELECT count(*) FROM queue_entries").await,
+        0
+    );
+    let (status, refreshed) = fixture
+        .call(
+            "POST",
+            &format!("{auto_path}/goals/revise"),
+            json!({"revision":6,"baseVersion":2,"goal":draft["envelope"]["goal"]}),
+            Some("fresh-auto"),
+        )
+        .await;
+    assert_eq!(status, 200, "{refreshed}");
+    let (_, draft) = fixture
+        .call("GET", &format!("{auto_path}/goals/3"), Value::Null, None)
+        .await;
+    let (status, auto_approved) = fixture
+        .call(
+            "POST",
+            &approve_path,
+            json!({"revision":7,"version":3,"hash":draft["hash"]}),
+            Some("auto-approved"),
+        )
+        .await;
+    assert_eq!(status, 200, "{auto_approved}");
+    assert_eq!(
+        sqlx_count(&db, "SELECT count(*) FROM queue_entries WHERE enabled=1").await,
+        1
+    );
+    assert_eq!(sqlx_count(&db, "SELECT count(*) FROM executions").await, 0);
     assert_eq!(
         c.call("POST", "/tasks", input, Some("task")).await,
         (201, task)

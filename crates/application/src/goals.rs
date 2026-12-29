@@ -311,6 +311,92 @@ impl GoalEnvelope {
         }
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalSource {
+    Manual,
+    DevelopmentFixture,
+    Pi,
+}
+impl GoalSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::DevelopmentFixture => "development_fixture",
+            Self::Pi => "pi",
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalVersion {
+    pub id: String,
+    pub version: i64,
+    pub hash: String,
+    pub envelope: GoalEnvelope,
+    pub source: GoalSource,
+    pub current: bool,
+    pub approved: bool,
+    pub approved_at: Option<String>,
+    pub created_at: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GenerateGoal {
+    pub revision: i64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EditGoal {
+    pub revision: i64,
+    pub base_version: i64,
+    pub goal: Goal,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviseGoal {
+    pub revision: i64,
+    pub base_version: i64,
+    pub feedback: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum GoalRevision {
+    Edit(EditGoal),
+    Feedback(ReviseGoal),
+}
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApproveGoal {
+    pub revision: i64,
+    pub version: i64,
+    pub hash: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalJob {
+    pub id: String,
+    pub kind: String,
+    pub status: String,
+    pub task_id: String,
+    pub base_revision: Option<i64>,
+    pub result: Option<crate::tasks::GoalSummary>,
+    pub error: Option<String>,
+}
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GoalHistoryQuery {
+    pub before: Option<i64>,
+    pub limit: Option<i64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalHistory {
+    pub items: Vec<GoalVersion>,
+    pub next_cursor: Option<i64>,
+    pub event_cursor: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

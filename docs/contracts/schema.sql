@@ -56,7 +56,7 @@ CREATE TABLE tasks (
   start_mode TEXT NOT NULL DEFAULT 'manual' CHECK(start_mode IN ('manual','auto')),
   status TEXT NOT NULL CHECK(status IN ('DRAFT','GENERATING_GOAL','AWAITING_APPROVAL','QUEUED','RUNNING',
     'VERIFYING','FIXING','AWAITING_ACCEPTANCE','BLOCKED','STOPPING','STOPPED','INTERRUPTED','COMPLETED','FAILED')),
-  current_goal_id TEXT, effective_goal_id TEXT,
+  current_goal_id TEXT, effective_goal_id TEXT, scope_feedback TEXT,
   revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0),
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
   UNIQUE(project_id,id),
@@ -79,6 +79,7 @@ CREATE TABLE goal_versions (
   content_json TEXT NOT NULL CHECK(json_valid(content_json)),  -- Goal + approved execution/check/scope material
   content_hash TEXT NOT NULL CHECK(length(content_hash)=64),
   revision_request TEXT, created_at TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'manual' CHECK(source IN ('manual','development_fixture','pi')),
   UNIQUE(task_id,version), UNIQUE(task_id,id), UNIQUE(task_id,id,content_hash)
 );
 CREATE TABLE goal_criteria (
@@ -267,3 +268,7 @@ CREATE TRIGGER agent_version_no_delete BEFORE DELETE ON agent_versions BEGIN SEL
 CREATE TRIGGER workflow_version_no_delete BEFORE DELETE ON workflow_versions BEGIN SELECT RAISE(ABORT,'workflow history immutable'); END;
 CREATE TRIGGER tool_policy_no_delete BEFORE DELETE ON tool_policies BEGIN SELECT RAISE(ABORT,'policy history immutable'); END;
 CREATE TRIGGER skill_version_no_delete BEFORE DELETE ON skill_versions BEGIN SELECT RAISE(ABORT,'skill history immutable'); END;
+
+CREATE TRIGGER no_fixture_goal_approval BEFORE INSERT ON goal_approvals
+WHEN EXISTS(SELECT 1 FROM goal_versions WHERE id=NEW.goal_id AND source='development_fixture')
+BEGIN SELECT RAISE(ABORT,'development fixture cannot authorize execution'); END;

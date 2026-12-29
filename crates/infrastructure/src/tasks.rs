@@ -135,7 +135,42 @@ pub(crate) async fn task_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Resul
     let start_mode = serde_json::from_value(json!(r.try_get::<String, _>("start_mode")?))?;
     let current_goal = goal_summary(tx, r.try_get("current_goal_id")?).await?;
     let effective_goal = goal_summary(tx, r.try_get("effective_goal_id")?).await?;
-    // This slice does not expose an executable command; M3b supplies the actual Goal gate.
+    let mut allowed_commands = match status {
+        TaskStatus::Draft => vec!["scope-revision"],
+        TaskStatus::GeneratingGoal => vec!["stop"],
+        TaskStatus::AwaitingApproval => {
+            let can_approve:i64=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM goal_versions WHERE id=? AND source!='development_fixture' AND json_array_length(content_json,'$.goal.questions')=0)")
+                .bind(current_goal.as_ref().map(|g|&g.id)).fetch_one(&mut **tx).await?;
+            let mut commands = vec!["revise", "scope-revision"];
+            if can_approve != 0 {
+                commands.push("approve")
+            }
+            commands
+        }
+        TaskStatus::Queued => vec!["stop", "scope-revision"],
+        TaskStatus::Stopped | TaskStatus::Failed | TaskStatus::Blocked => {
+            let mut commands = vec!["scope-revision"];
+            if effective_goal.as_ref().is_some_and(|g| g.approved) {
+                commands.push("retry")
+            }
+            commands
+        }
+        _ => vec![],
+    };
+    let mut blocked_reason = None;
+    if status == TaskStatus::Queued {
+        let enabled: Option<i64> =
+            sqlx::query_scalar("SELECT enabled FROM queue_entries WHERE task_id=?")
+                .bind(id)
+                .fetch_optional(&mut **tx)
+                .await?;
+        if enabled == Some(0) {
+            allowed_commands.push("run")
+        } else {
+            blocked_reason = Some("RUNTIME_UNAVAILABLE".into())
+        }
+    }
+    let allowed_commands = allowed_commands.into_iter().map(str::to_owned).collect();
     Ok(Task {
         id: id.into(),
         title: r.try_get("title")?,
@@ -147,10 +182,11 @@ pub(crate) async fn task_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Resul
         start_mode,
         status,
         revision: r.try_get("revision")?,
+        scope_feedback: r.try_get("scope_feedback")?,
         current_goal,
         effective_goal,
-        allowed_commands: vec![],
-        blocked_reason: Some("GOAL_GATE_NOT_ENABLED".into()),
+        allowed_commands,
+        blocked_reason,
         progress_percent: 0,
         created_at: r.try_get("created_at")?,
         updated_at: r.try_get("updated_at")?,

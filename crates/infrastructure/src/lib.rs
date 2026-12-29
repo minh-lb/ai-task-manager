@@ -93,6 +93,8 @@ pub enum DbError {
     Migration(#[from] sqlx::migrate::MigrateError),
     #[error("data directory unavailable")]
     Io(#[from] io::Error),
+    #[error("Goal job recovery failed")]
+    GoalRecovery,
     #[error("invalid event cursor or limit")]
     Cursor,
     #[error("invalid persisted event")]
@@ -102,6 +104,7 @@ pub enum DbError {
 pub struct Database {
     pool: SqlitePool,
     secrets: secrets::SecretStore,
+    goal_slots: std::sync::Arc<tokio::sync::Semaphore>,
 }
 impl Database {
     pub async fn open(dir: &Path) -> Result<Self, DbError> {
@@ -121,10 +124,17 @@ impl Database {
             .await?;
         sqlx::migrate!("../../migrations").run(&pool).await?;
         let secrets = secrets::SecretStore::open(dir)?;
-        let db = Self { pool, secrets };
+        let db = Self {
+            pool,
+            secrets,
+            goal_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+        };
         db.initialize_settings().await?;
         db.initialize_policies().await?;
         db.reconcile_secrets().await?;
+        db.reconcile_goal_jobs()
+            .await
+            .map_err(|_| DbError::GoalRecovery)?;
         Ok(db)
     }
     pub fn pool(&self) -> &SqlitePool {
@@ -229,3 +239,4 @@ pub mod definitions;
 pub mod tasks;
 
 pub mod goal_material;
+pub mod goal_versions;

@@ -23,6 +23,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/tasks/{id}", get(get_task))
         .route("/api/v1/tasks/{id}/run", post(run_task))
         .route("/api/v1/tasks/{id}/retry", post(retry_task))
+        .route("/api/v1/tasks/{id}/stop", post(stop_task))
+        .route("/api/v1/tasks/{id}/scope-revision", post(revise_scope))
 }
 #[utoipa::path(get,path="/api/v1/tasks",params(("cursor"=Option<String>,Query),("limit"=Option<i64>,Query),("q"=Option<String>,Query),("projectId"=Option<String>,Query),("status"=Option<TaskStatus>,Query)),responses((status=200,body=CatalogPage<Task>),(status=400,body=ErrorResponse),(status=401,body=ErrorResponse),(status=403,body=ErrorResponse),(status=503,body=ErrorResponse)))]
 pub async fn list_tasks(
@@ -50,60 +52,52 @@ pub async fn get_task(
 ) -> Result<Json<CatalogDetail<Task>>, ApiError> {
     Ok(Json(s.db.get_task(&id(&raw)?).await?))
 }
-async fn deny_before_goal_gate(
-    s: AppState,
-    raw: String,
-    h: HeaderMap,
-    input: Result<Json<TaskCommand>, JsonRejection>,
-) -> ApiError {
-    let validation = async {
-        let _ = key(&h)?;
-        let command = json(input)?;
-        if command.revision < 1
-            || command
-                .reason
-                .as_ref()
-                .is_some_and(|r| r.len() > 4096 || r.contains('\0'))
-        {
-            return Err::<ApiError, ApiError>(CatalogError::Invalid.into());
-        }
-        let t = s.db.get_task(&id(&raw)?).await?.item;
-        if t.revision != command.revision {
-            return Err(CatalogError::Revision.into());
-        }
-        if t.effective_goal.is_none() {
-            return Ok(ApiError::new(
-                StatusCode::CONFLICT,
-                "GOAL_APPROVAL_REQUIRED",
-                "An effective operator-approved Goal is required",
-            ));
-        }
-        Ok(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "RUNTIME_UNAVAILABLE",
-            "Execution is not enabled",
-        ))
-    }
-    .await;
-    match validation {
-        Ok(e) | Err(e) => e,
-    }
-}
-#[utoipa::path(post,path="/api/v1/tasks/{id}/run",params(("id"=String,Path),("Idempotency-Key"=String,Header),("X-CSRF-Token"=String,Header)),request_body=TaskCommand,responses((status=400,body=ErrorResponse),(status=401,body=ErrorResponse),(status=403,body=ErrorResponse),(status=404,body=ErrorResponse),(status=409,body=ErrorResponse),(status=422,body=ErrorResponse),(status=503,body=ErrorResponse)))]
+#[utoipa::path(post,path="/api/v1/tasks/{id}/run",params(("id"=String,Path),("Idempotency-Key"=String,Header),("X-CSRF-Token"=String,Header)),request_body=TaskCommand,responses((status=200,body=Task),(status=400,body=ErrorResponse),(status=401,body=ErrorResponse),(status=403,body=ErrorResponse),(status=404,body=ErrorResponse),(status=409,body=ErrorResponse),(status=422,body=ErrorResponse),(status=503,body=ErrorResponse)))]
 pub async fn run_task(
     State(s): State<AppState>,
     Path(raw): Path<String>,
     h: HeaderMap,
     input: Result<Json<TaskCommand>, JsonRejection>,
-) -> ApiError {
-    deny_before_goal_gate(s, raw, h, input).await
+) -> Result<Json<Task>, ApiError> {
+    Ok(Json(
+        s.db.queue_command(&id(&raw)?, json(input)?, key(&h)?, false)
+            .await?,
+    ))
 }
-#[utoipa::path(post,path="/api/v1/tasks/{id}/retry",params(("id"=String,Path),("Idempotency-Key"=String,Header),("X-CSRF-Token"=String,Header)),request_body=TaskCommand,responses((status=400,body=ErrorResponse),(status=401,body=ErrorResponse),(status=403,body=ErrorResponse),(status=404,body=ErrorResponse),(status=409,body=ErrorResponse),(status=422,body=ErrorResponse),(status=503,body=ErrorResponse)))]
+#[utoipa::path(post,path="/api/v1/tasks/{id}/retry",params(("id"=String,Path),("Idempotency-Key"=String,Header),("X-CSRF-Token"=String,Header)),request_body=TaskCommand,responses((status=200,body=Task),(status=400,body=ErrorResponse),(status=401,body=ErrorResponse),(status=403,body=ErrorResponse),(status=404,body=ErrorResponse),(status=409,body=ErrorResponse),(status=422,body=ErrorResponse),(status=503,body=ErrorResponse)))]
 pub async fn retry_task(
     State(s): State<AppState>,
     Path(raw): Path<String>,
     h: HeaderMap,
     input: Result<Json<TaskCommand>, JsonRejection>,
-) -> ApiError {
-    deny_before_goal_gate(s, raw, h, input).await
+) -> Result<Json<Task>, ApiError> {
+    Ok(Json(
+        s.db.queue_command(&id(&raw)?, json(input)?, key(&h)?, true)
+            .await?,
+    ))
+}
+
+#[utoipa::path(post,path="/api/v1/tasks/{id}/stop",params(("id"=String,Path),("Idempotency-Key"=String,Header),("X-CSRF-Token"=String,Header)),request_body=TaskCommand,responses((status=202,body=Task),(status=401,body=ErrorResponse),(status=403,body=ErrorResponse),(status=404,body=ErrorResponse),(status=409,body=ErrorResponse),(status=422,body=ErrorResponse),(status=503,body=ErrorResponse)))]
+pub async fn stop_task(
+    State(s): State<AppState>,
+    Path(raw): Path<String>,
+    h: HeaderMap,
+    input: Result<Json<TaskCommand>, JsonRejection>,
+) -> Result<(StatusCode, Json<Task>), ApiError> {
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(s.db.stop_task(&id(&raw)?, json(input)?, key(&h)?).await?),
+    ))
+}
+#[utoipa::path(post,path="/api/v1/tasks/{id}/scope-revision",params(("id"=String,Path),("Idempotency-Key"=String,Header),("X-CSRF-Token"=String,Header)),request_body=ScopeRevision,responses((status=200,body=Task),(status=401,body=ErrorResponse),(status=403,body=ErrorResponse),(status=404,body=ErrorResponse),(status=409,body=ErrorResponse),(status=422,body=ErrorResponse),(status=503,body=ErrorResponse)))]
+pub async fn revise_scope(
+    State(s): State<AppState>,
+    Path(raw): Path<String>,
+    h: HeaderMap,
+    input: Result<Json<ScopeRevision>, JsonRejection>,
+) -> Result<Json<Task>, ApiError> {
+    Ok(Json(
+        s.db.revise_scope(&id(&raw)?, json(input)?, key(&h)?)
+            .await?,
+    ))
 }

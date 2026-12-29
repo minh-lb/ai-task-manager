@@ -162,6 +162,7 @@ pub struct Task {
     pub start_mode: StartMode,
     pub status: TaskStatus,
     pub revision: i64,
+    pub scope_feedback: Option<String>,
     pub current_goal: Option<GoalSummary>,
     pub effective_goal: Option<GoalSummary>,
     pub allowed_commands: Vec<String>,
@@ -183,9 +184,18 @@ pub struct TaskQuery {
 fn default_limit() -> i64 {
     50
 }
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TaskCommand {
     pub revision: i64,
     pub reason: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScopeRevision {
+    pub revision: i64,
+    pub repository_ids: Vec<String>,
+    pub instructions: String,
+    pub execution: ExecutionSelection,
+    pub feedback: Option<String>,
 }
