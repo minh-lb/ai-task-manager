@@ -163,7 +163,7 @@ fn repository(row: SqliteRow) -> Result<Repository> {
         access_status,
     })
 }
-async fn project_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<Project> {
+pub(crate) async fn project_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<Project> {
     project(
         sqlx::query(&format!("{PROJECT_SELECT} WHERE p.id=?"))
             .bind(id)
@@ -172,7 +172,7 @@ async fn project_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<Projec
             .ok_or(CatalogError::NotFound)?,
     )
 }
-async fn repo_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<Repository> {
+pub(crate) async fn repo_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<Repository> {
     repository(
         sqlx::query("SELECT * FROM repositories WHERE id=?")
             .bind(id)

@@ -27,6 +27,7 @@ use uuid::Uuid;
 mod catalog;
 mod definitions;
 mod settings;
+mod tasks;
 
 const BOOTSTRAP_TTL: Duration = Duration::from_secs(300);
 const SESSION_TTL: Duration = Duration::from_secs(8 * 60 * 60);
@@ -406,6 +407,7 @@ fn base_router() -> Router<AppState> {
         .merge(catalog::routes())
         .merge(settings::routes())
         .merge(definitions::routes())
+        .merge(tasks::routes())
         .route("/api/{*rest}", get(api_not_found).post(api_not_found))
         .layer(DefaultBodyLimit::max(256 * 1024))
 }
@@ -468,7 +470,12 @@ pub fn router_with_web(state: AppState, web: &std::path::Path, csp: HeaderValue)
         definitions::get_workflow,
         definitions::patch_workflow,
         definitions::archive_workflow,
-        definitions::workflow_versions
+        definitions::workflow_versions,
+        tasks::list_tasks,
+        tasks::create_task,
+        tasks::get_task,
+        tasks::run_task,
+        tasks::retry_task
     ),
     components(schemas(
         HealthResponse,

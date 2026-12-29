@@ -133,3 +133,48 @@ pub async fn inspect(path: &str, branch: &str) -> Result<GitIdentity, InvalidRep
     #[cfg(not(unix))]
     Err(InvalidRepository)
 }
+
+/// Validate explicit prefixes against the committed tree, not dirty working files.
+/// New nonexistent paths are allowed; existing symlink/gitlink/file ancestors are not.
+pub async fn prefix_safe_at_commit(
+    root: &str,
+    commit: &str,
+    prefix: &str,
+) -> Result<(), InvalidRepository> {
+    if !atm_application::catalog::valid_relative(prefix)
+        || commit.is_empty()
+        || commit.len() > 128
+        || !commit.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(InvalidRepository);
+    }
+    if prefix == "." {
+        return Ok(());
+    }
+    let parts: Vec<&str> = prefix.split('/').collect();
+    for i in 1..=parts.len() {
+        let path = parts[..i].join("/");
+        let mode = git(
+            Path::new(root),
+            &[
+                "--literal-pathspecs",
+                "ls-tree",
+                "--full-tree",
+                "--format=%(objectmode)",
+                commit,
+                "--",
+                &path,
+            ],
+        )
+        .await?;
+        if mode.is_empty() {
+            return Ok(());
+        }
+        match mode.as_str() {
+            "040000" => {}
+            "100644" | "100755" if i == parts.len() => {}
+            _ => return Err(InvalidRepository),
+        }
+    }
+    Ok(())
+}

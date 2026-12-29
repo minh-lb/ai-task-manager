@@ -225,3 +225,7 @@ mod secrets;
 pub mod settings;
 
 pub mod definitions;
+
+pub mod tasks;
+
+pub mod goal_material;
