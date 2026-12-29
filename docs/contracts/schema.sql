@@ -116,6 +116,7 @@ CREATE TABLE executions (
   fix_rounds INTEGER NOT NULL DEFAULT 0 CHECK(fix_rounds>=0), workspace_digest TEXT, candidate_digest TEXT, failure_reason TEXT,
   pending_repair_json TEXT CHECK(pending_repair_json IS NULL OR json_valid(pending_repair_json)),
   revision INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT,
+  coordinator_token TEXT,
   UNIQUE(task_id,run_number), UNIQUE(id,goal_id), UNIQUE(id,goal_id,goal_hash), UNIQUE(id,goal_hash), UNIQUE(id,claim_token),
   FOREIGN KEY(task_id,goal_id,goal_hash) REFERENCES goal_approvals(task_id,goal_id,content_hash),
   CHECK(status NOT IN ('COMPLETED','STOPPED','FAILED') OR stopped_confirmed=1)
@@ -435,3 +436,9 @@ CREATE TRIGGER repo_lock_sandbox_stop_guard BEFORE DELETE ON repo_locks
 WHEN EXISTS(SELECT 1 FROM sandbox_jobs j WHERE j.execution_id=OLD.execution_id AND (j.stopped_confirmed=0 OR j.status IN ('PREPARING','SNAPSHOT_READY','CREATING','CREATED','RUNNING','INTERRUPTED')))
  OR EXISTS(SELECT 1 FROM step_runs s WHERE s.execution_id=OLD.execution_id AND s.kind='check' AND s.session_id IS NOT NULL AND s.status='RUNNING')
 BEGIN SELECT RAISE(ABORT,'sandbox or check step stop unconfirmed'); END;
+
+CREATE UNIQUE INDEX execution_coordinator_token ON executions(coordinator_token) WHERE coordinator_token IS NOT NULL;
+CREATE TRIGGER execution_coordinator_reservation BEFORE UPDATE OF coordinator_token ON executions
+WHEN (OLD.coordinator_token IS NOT NULL AND NEW.coordinator_token IS NOT OLD.coordinator_token)
+ OR (OLD.coordinator_token IS NULL AND NEW.coordinator_token IS NOT NULL AND OLD.status NOT IN ('PREPARING','STOPPING'))
+BEGIN SELECT RAISE(ABORT,'execution coordinator reservation immutable'); END;

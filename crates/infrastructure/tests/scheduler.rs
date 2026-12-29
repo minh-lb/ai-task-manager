@@ -1187,11 +1187,11 @@ async fn broker_read_only_policies_and_workspace_root_fence() {
     assert_eq!(std::fs::read(w.join("sentinel")).unwrap(), b"replacement");
 }
 
-async fn check_fixture(
+async fn approved_check_claim_fixture(
     f: &Fixture,
     script: &str,
     timeout: i64,
-) -> (atm_infrastructure::scheduler::Claim, String, String, String) {
+) -> (atm_infrastructure::scheduler::Claim, String, String) {
     use atm_application::{
         catalog::{CheckInput, PatchRepository},
         definitions::{OnFail, RetryPolicy, StepKind, WorkflowSpec, WorkflowStep},
@@ -1339,6 +1339,14 @@ async fn check_fixture(
             .await
             .unwrap()
             .unwrap();
+    (c, check, other)
+}
+async fn check_fixture(
+    f: &Fixture,
+    script: &str,
+    timeout: i64,
+) -> (atm_infrastructure::scheduler::Claim, String, String, String) {
+    let (c, check, other) = approved_check_claim_fixture(f, script, timeout).await;
     assert_eq!(
         f.db.provision_claim(&c.id, &c.claim_token).await.unwrap(),
         atm_infrastructure::workspace::ProvisionOutcome::Ready
@@ -2967,4 +2975,320 @@ async fn supervised_workflow_check_stop_cancels_owned_container() {
     assert_eq!(result, AgentStepResult::Cancelled);
     assert_eq!(count(&f.db,"SELECT count(*) FROM sandbox_jobs WHERE cancel_requested=1 AND stopped_confirmed=1 AND status='FAILED'").await,1);
     assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+}
+
+#[tokio::test]
+async fn active_stop_fences_claim_and_retry_uses_fresh_workspace() {
+    use atm_application::tasks::{TaskCommand, TaskStatus};
+    use atm_infrastructure::coordinator::ExecutionOutcome;
+    let f = Fixture::new().await;
+    let task = f
+        .task(
+            "stop-active",
+            &f.project,
+            vec![f.repos[0].clone()],
+            Priority::Normal,
+            StartMode::Auto,
+        )
+        .await;
+    let c = f.db.claim_next(Utc::now()).await.unwrap().unwrap();
+    let current = f.db.get_task(&task.id).await.unwrap().item;
+    let cmd = TaskCommand {
+        revision: current.revision,
+        reason: None,
+    };
+    let stopped =
+        f.db.stop_task(&task.id, cmd.clone(), "stop-active")
+            .await
+            .unwrap();
+    assert_eq!(stopped.status, TaskStatus::Stopping);
+    let replay = f.db.stop_task(&task.id, cmd, "stop-active").await.unwrap();
+    assert_eq!(replay.revision, stopped.revision);
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 1);
+    assert!(
+        f.db.queue_command(
+            &task.id,
+            TaskCommand {
+                revision: stopped.revision,
+                reason: None
+            },
+            "early-retry",
+            true
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        f.db.execute_claim(c).await.unwrap(),
+        ExecutionOutcome::Stopped
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 0);
+    let current = f.db.get_task(&task.id).await.unwrap().item;
+    assert_eq!(current.status, TaskStatus::Stopped);
+    f.db.queue_command(
+        &task.id,
+        TaskCommand {
+            revision: current.revision,
+            reason: None,
+        },
+        "retry-fresh",
+        true,
+    )
+    .await
+    .unwrap();
+    let second = f.db.claim_next(Utc::now()).await.unwrap().unwrap();
+    assert_eq!(second.run_number, 2);
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM executions WHERE status='STOPPED'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(DISTINCT workspace_path) FROM execution_repositories"
+        )
+        .await,
+        2
+    );
+}
+
+#[tokio::test]
+async fn coordinator_real_missing_runtime_failure_is_not_completion() {
+    use atm_infrastructure::coordinator::ExecutionOutcome;
+    let f = Fixture::new().await;
+    f.task(
+        "run-fail",
+        &f.project,
+        vec![f.repos[0].clone()],
+        Priority::Normal,
+        StartMode::Auto,
+    )
+    .await;
+    assert!(f.db.claim_ready_work(Utc::now()).await.unwrap().is_none());
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 0);
+    // Inject exact internal claim in test to exercise actual coordinator without a provider.
+    let c = f.db.claim_next(Utc::now()).await.unwrap().unwrap();
+    assert_eq!(
+        f.db.execute_claim(c).await.unwrap(),
+        ExecutionOutcome::Failed
+    );
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM executions WHERE status='FAILED' AND stopped_confirmed=1"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(&f.db, "SELECT count(*) FROM tasks WHERE status='COMPLETED'").await,
+        0
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 0);
+}
+
+#[tokio::test]
+async fn coordinator_check_only_real_runner_never_completes_without_verifier() {
+    use atm_application::tasks::{TaskCommand, TaskStatus};
+    use atm_infrastructure::coordinator::ExecutionOutcome;
+    let f = Fixture::new().await;
+    let (c, _, _) = approved_check_claim_fixture(&f, "test -f ok", 60).await;
+    let task_id = c.task_id.clone();
+    let result = f.db.execute_claim(c).await.unwrap();
+    if std::env::var("ATM_TEST_DOCKER").as_deref() == Ok("1") {
+        assert_eq!(result, ExecutionOutcome::Blocked);
+        assert_eq!(count(&f.db,"SELECT count(*) FROM sandbox_jobs WHERE status='FINISHED' AND exit_code=0 AND stopped_confirmed=1").await,1);
+        assert_eq!(
+            count(
+                &f.db,
+                "SELECT count(*) FROM step_runs WHERE kind='verify_goal' AND status='BLOCKED'"
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            count(
+                &f.db,
+                "SELECT count(*) FROM executions WHERE status='BLOCKED' AND stopped_confirmed=1"
+            )
+            .await,
+            1
+        );
+        assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+        let task = f.db.get_task(&task_id).await.unwrap().item;
+        assert_eq!(task.status, TaskStatus::Blocked);
+        let stopped =
+            f.db.stop_task(
+                &task_id,
+                TaskCommand {
+                    revision: task.revision,
+                    reason: None,
+                },
+                "idle-stop",
+            )
+            .await
+            .unwrap();
+        assert_eq!(stopped.status, TaskStatus::Stopped);
+        assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 0);
+    } else {
+        assert!(matches!(
+            result,
+            ExecutionOutcome::Failed | ExecutionOutcome::Blocked
+        ));
+    }
+    assert_eq!(
+        count(&f.db, "SELECT count(*) FROM tasks WHERE status='COMPLETED'").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn coordinator_operator_stop_cancels_real_check_and_releases_only_after_proof() {
+    if std::env::var("ATM_TEST_DOCKER").as_deref() != Ok("1") {
+        return;
+    }
+    use atm_application::tasks::{TaskCommand, TaskStatus};
+    use atm_infrastructure::coordinator::ExecutionOutcome;
+    let f = Fixture::new().await;
+    let (c, _, _) = approved_check_claim_fixture(&f, "sleep 60", 90).await;
+    let task_id = c.task_id.clone();
+    let db = f.db.clone();
+    let worker = tokio::spawn(async move { db.execute_claim(c).await });
+    let mut running = false;
+    for _ in 0..400 {
+        if count(
+            &f.db,
+            "SELECT count(*) FROM sandbox_jobs WHERE status='RUNNING'",
+        )
+        .await
+            == 1
+        {
+            running = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(running);
+    let task = f.db.get_task(&task_id).await.unwrap().item;
+    let stop =
+        f.db.stop_task(
+            &task_id,
+            TaskCommand {
+                revision: task.revision,
+                reason: None,
+            },
+            "active-check-stop",
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop.status, TaskStatus::Stopping);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(result, ExecutionOutcome::Stopped);
+    assert_eq!(count(&f.db,"SELECT count(*) FROM sandbox_jobs WHERE stopped_confirmed=1 AND cancel_requested=1 AND status='FAILED'").await,1);
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM executions WHERE status='STOPPED' AND stopped_confirmed=1"
+        )
+        .await,
+        1
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 0);
+}
+
+#[tokio::test]
+async fn actual_coordinator_keeps_queue_without_runtime_and_shuts_down() {
+    let f = Fixture::new().await;
+    f.task(
+        "background-not-ready",
+        &f.project,
+        vec![f.repos[0].clone()],
+        Priority::Normal,
+        StartMode::Auto,
+    )
+    .await;
+    let (stop, worker) = f.db.start_coordinator();
+    let mut reason = false;
+    for _ in 0..100 {
+        if count(&f.db,"SELECT count(*) FROM queue_entries WHERE enabled=1 AND blocked_reason='RUNTIME_UNAVAILABLE'").await==1{reason=true;break;}
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(reason);
+    assert_eq!(count(&f.db, "SELECT count(*) FROM executions").await, 0);
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 0);
+    stop.send_replace(true);
+    tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn coordinator_unknown_agent_identity_retains_lock_after_stop() {
+    use atm_application::tasks::{TaskCommand, TaskStatus};
+    use atm_infrastructure::coordinator::ExecutionOutcome;
+    let f = Fixture::new().await;
+    let (c, step) = broker_fixture(&f, 0, DEVELOPER_POLICY, ".").await;
+    // Model the durable crash window after intent but before observed identity;
+    // no fake process-exit proof is inserted.
+    sqlx::query("UPDATE step_runs SET runtime_kind='pi',session_id=? WHERE id=?")
+        .bind(atm_domain::Id::new().to_string())
+        .bind(&step)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE step_runs SET launch_intent=1,stopped_confirmed=0 WHERE id=?")
+        .bind(&step)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    let task = f.db.get_task(&c.task_id).await.unwrap().item;
+    let stopped =
+        f.db.stop_task(
+            &task.id,
+            TaskCommand {
+                revision: task.revision,
+                reason: None,
+            },
+            "unknown-step-stop",
+        )
+        .await
+        .unwrap();
+    assert_eq!(stopped.status, TaskStatus::Stopping);
+    assert_eq!(
+        f.db.execute_claim(c).await.unwrap(),
+        ExecutionOutcome::Interrupted
+    );
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM executions WHERE status='INTERRUPTED' AND stopped_confirmed=0"
+        )
+        .await,
+        1
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 1);
+    let current = f.db.get_task(&task.id).await.unwrap().item;
+    assert_eq!(current.status, TaskStatus::Interrupted);
+    assert!(
+        f.db.queue_command(
+            &task.id,
+            TaskCommand {
+                revision: current.revision,
+                reason: None
+            },
+            "unknown-no-retry",
+            true
+        )
+        .await
+        .is_err()
+    );
 }

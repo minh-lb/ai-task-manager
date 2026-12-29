@@ -764,12 +764,42 @@ impl Database {
         }
         let op = format!("task.stop:{id}");
         let digest = canonical_hash(&cmd)?;
+        let _gate = self.exclusive_tool_gate().await;
         let mut tx = self.begin().await?;
         if let Some(t) = catalog::replay(&mut tx, &op, key, &digest).await? {
             return Ok(t);
         }
         let t = task_tx(&mut tx, id).await?;
         catalog::ensure_revision(t.revision, cmd.revision)?;
+        if matches!(
+            t.status,
+            TaskStatus::Running
+                | TaskStatus::Verifying
+                | TaskStatus::Fixing
+                | TaskStatus::Stopping
+                | TaskStatus::Blocked
+                | TaskStatus::AwaitingAcceptance
+        ) {
+            let row=sqlx::query("SELECT id,claim_token FROM executions WHERE task_id=? AND status IN ('PREPARING','RUNNING','VERIFYING','FIXING','STOPPING','BLOCKED','AWAITING_ACCEPTANCE')")
+                .bind(id).fetch_optional(&mut *tx).await?.ok_or(CatalogError::InUse)?;
+            let execution: String = row.try_get("id")?;
+            let claim: String = row.try_get("claim_token")?;
+            crate::coordinator::request_stop_tx(&mut tx, &execution, &claim, "OPERATOR_CANCELLED")
+                .await?;
+            let updated = task_tx(&mut tx, id).await?;
+            task_record(
+                &mut tx,
+                id,
+                "task.stop_requested",
+                updated.revision,
+                AuditActor::Operator,
+                json!({"executionId":execution}),
+            )
+            .await?;
+            catalog::save_replay_status(&mut tx, &op, key, &digest, 202, &updated).await?;
+            tx.commit().await?;
+            return Ok(updated);
+        }
         no_writer(&mut tx, id).await?;
         match t.status {
             TaskStatus::GeneratingGoal => {

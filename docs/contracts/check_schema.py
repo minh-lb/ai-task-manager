@@ -119,6 +119,9 @@ rejects("ongoing check reservation prevents lock release","DELETE FROM repo_lock
 rejects("ongoing check reservation prevents execution stop","UPDATE executions SET stopped_confirmed=1 WHERE id='e'")
 execute("UPDATE step_runs SET status='FAILED' WHERE id='checkstep'")
 rejects("terminal check cannot become success","UPDATE step_runs SET status='PASSED' WHERE id='checkstep'")
+execute("UPDATE executions SET coordinator_token='coord' WHERE id='e'")
+rejects("coordinator reservation immutable","UPDATE executions SET coordinator_token='foreign' WHERE id='e'")
+rejects("coordinator reservation not reset","UPDATE executions SET coordinator_token=NULL WHERE id='e'")
 db.commit()
 assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 assert db.execute("PRAGMA integrity_check").fetchone()[0] == 'ok'

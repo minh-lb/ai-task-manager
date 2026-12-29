@@ -473,6 +473,31 @@ fn store_logs(p: &PreparedCheck, output: &Output) -> Result<(String, String)> {
     Ok((text_hash(&output.stdout), text_hash(&output.stderr)))
 }
 impl Database {
+    /// Read-only readiness probe of the exact trusted daemon and pinned image.
+    /// Never pull an image, execute a candidate, or use inherited Docker config.
+    pub(crate) async fn docker_ready(&self) -> bool {
+        if !cfg!(target_os = "linux")
+            || docker_binary().is_none()
+            || workspace_git::workspace_key(&self.data_root)
+                .ok()
+                .as_deref()
+                != Some(&self.data_root_key)
+        {
+            return false;
+        }
+        let parent = self.data_root.join("dispatch-probes");
+        if workspace_git::private_parent(&parent).is_err() {
+            return false;
+        }
+        let Ok(config) = workspace_git::OwnedDir::create(&parent.join(catalog::id())) else {
+            return false;
+        };
+        let available = matches!(cli(config.path(), &strs(&["version","--format","{{.Server.Version}}"]),Duration::from_secs(10),None).await,Ok(ref o) if o.ok())
+            && matches!(cli(config.path(),&strs(&["image","inspect","--format","{{.Id}}",IMAGE]),Duration::from_secs(10),None).await,Ok(ref o) if o.ok() && std::str::from_utf8(&o.stdout).ok().and_then(|s|s.trim().strip_prefix("sha256:")).is_some_and(hex_id));
+        config.rollback().is_ok() && available
+    }
+}
+impl Database {
     /// Intent only. The worker observes it and confirms the exact container stopped.
     pub async fn request_cancel_sandbox_job(
         &self,
