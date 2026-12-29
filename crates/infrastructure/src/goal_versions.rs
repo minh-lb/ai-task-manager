@@ -15,14 +15,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{Row, Sqlite, Transaction};
 type Result<T> = std::result::Result<T, CatalogError>;
+#[path = "goal_runtime.rs"]
+mod runtime;
 
 #[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Proposal {
     revision: i64,
     base_goal_id: Option<String>,
     material: MaterialContext,
     feedback: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prior_goal: Option<Goal>,
 }
 pub(crate) async fn version(
     tx: &mut Transaction<'_, Sqlite>,
@@ -193,6 +199,27 @@ impl Database {
             event_cursor,
         })
     }
+    /// Internal read-only broker fence: the durable running proposal and exact
+    /// material, task revision, base Goal and configuration must still match.
+    pub(crate) async fn goal_read_context(&self, jid: &str) -> Result<(MaterialContext, String)> {
+        let mut tx = self.pool().begin().await?;
+        let row=sqlx::query("SELECT task_id,request_json FROM jobs WHERE id=? AND kind IN ('goal_generate','goal_revise') AND status='RUNNING' AND cancel_requested=0")
+            .bind(jid).fetch_optional(&mut *tx).await?.ok_or(CatalogError::InUse)?;
+        let task_id: String = row.try_get("task_id")?;
+        let req: Proposal = serde_json::from_str(&row.try_get::<String, _>("request_json")?)?;
+        let task = task_tx(&mut tx, &task_id).await?;
+        if req.material.task_id != task_id
+            || task.status != TaskStatus::GeneratingGoal
+            || task.revision != req.revision
+            || task.current_goal.as_ref().map(|g| &g.id) != req.base_goal_id.as_ref()
+        {
+            return Err(CatalogError::Revision);
+        }
+        require_material(&mut tx, &task, &req.material).await?;
+        let hash = canonical_hash(&req)?;
+        tx.commit().await?;
+        Ok((req.material, hash))
+    }
     pub async fn get_goal_job(&self, id: &str) -> Result<GoalJob> {
         let mut tx = self.pool().begin().await?;
         let j = job(&mut tx, id).await?;
@@ -227,9 +254,16 @@ impl Database {
         let t = task_tx(&mut read, id).await?;
         check_draft(&t, revision, base)?;
         read.commit().await?;
-        if !fixture {
-            return Err(CatalogError::RuntimeUnavailable);
-        }
+        let runtime = if fixture {
+            None
+        } else {
+            Some(
+                self.pi_runtime
+                    .get()
+                    .cloned()
+                    .ok_or(CatalogError::RuntimeUnavailable)?,
+            )
+        };
         let (t, material) = match self.resolve_goal_material(id).await {
             Ok(resolved) => resolved,
             Err(error) => {
@@ -248,11 +282,15 @@ impl Database {
         check_draft(&current, revision, base)?;
         require_material(&mut tx, &current, &material).await?;
         let active: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM jobs WHERE status IN ('QUEUED','RUNNING')")
+            sqlx::query_scalar("SELECT count(*) FROM jobs WHERE status IN ('QUEUED','RUNNING') OR (runtime_kind='pi' AND stopped_confirmed=0)")
                 .fetch_one(&mut *tx)
                 .await?;
         if active >= 2 {
             return Err(CatalogError::JobLimit);
+        }
+        let unresolved:i64=sqlx::query_scalar("SELECT count(*) FROM jobs WHERE task_id=? AND runtime_kind='pi' AND stopped_confirmed=0").bind(id).fetch_one(&mut *tx).await?;
+        if unresolved != 0 {
+            return Err(CatalogError::InUse);
         }
         let general_json: String =
             sqlx::query_scalar("SELECT value_json FROM settings WHERE key='general'")
@@ -264,6 +302,23 @@ impl Database {
             return Err(CatalogError::Invalid);
         }
         let timeout = std::time::Duration::from_secs(general.generation_timeout_seconds as u64);
+        let grace = std::time::Duration::from_secs(general.cancel_grace_seconds as u64);
+        let provider_revision = if fixture {
+            None
+        } else {
+            let provider = crate::readonly_git::selected_goal_provider(&material)
+                .map_err(|_| CatalogError::RuntimeUnavailable)?;
+            Some(
+                self.selected_provider_revision(&mut tx, &provider)
+                    .await
+                    .map_err(|_| CatalogError::RuntimeUnavailable)?,
+            )
+        };
+        let prior_goal = if let Some(number) = base {
+            Some(version(&mut tx, id, number).await?.envelope.goal)
+        } else {
+            None
+        };
         let jid = catalog::id();
         let now = catalog::now();
         let req = Proposal {
@@ -271,8 +326,10 @@ impl Database {
             base_goal_id: t.current_goal.map(|g| g.id),
             material,
             feedback: feedback.or(t.scope_feedback),
+            provider_revision,
+            prior_goal,
         };
-        sqlx::query("INSERT INTO jobs(id,task_id,kind,status,request_json,created_at,updated_at) VALUES(?,?,?,'QUEUED',?,?,?)").bind(&jid).bind(id).bind(if base.is_none(){"goal_generate"}else{"goal_revise"}).bind(serde_json::to_string(&req)?).bind(&now).bind(&now).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO jobs(id,task_id,kind,status,request_json,created_at,updated_at,runtime_kind) VALUES(?,?,?,'QUEUED',?,?,?,?)").bind(&jid).bind(id).bind(if base.is_none(){"goal_generate"}else{"goal_revise"}).bind(serde_json::to_string(&req)?).bind(&now).bind(&now).bind(if fixture{"fixture"}else{"pi"}).execute(&mut *tx).await?;
         sqlx::query(
             "UPDATE tasks SET status='GENERATING_GOAL',revision=revision+1,updated_at=? WHERE id=?",
         )
@@ -298,6 +355,10 @@ impl Database {
             let Ok(_slot) = db.goal_slots.acquire().await else {
                 return;
             };
+            if let Some(runtime) = runtime {
+                db.run_pi_goal_job(&jid, req, runtime, timeout, grace).await;
+                return;
+            }
             let outcome = tokio::select! {
                 r=db.finish_fixture_job(&jid,req)=>r.map_err(|_|"PROPOSAL_FAILED"),
                 _=db.goal_job_cancelled(&jid)=>Ok(()),
@@ -528,7 +589,7 @@ impl Database {
         tx.commit().await?;
         Ok(updated)
     }
-    pub async fn reconcile_goal_jobs(&self) -> Result<()> {
+    pub(crate) async fn reconcile_goal_jobs(&self) -> Result<()> {
         let mut tx = self.begin().await?;
         let rows=sqlx::query("SELECT id,task_id FROM jobs WHERE kind IN ('goal_generate','goal_revise') AND status IN ('QUEUED','RUNNING')").fetch_all(&mut *tx).await?;
         for r in rows {
@@ -550,6 +611,7 @@ impl Database {
             }
         }
         tx.commit().await?;
+        self.reconcile_interrupted_pi_jobs().await?;
         Ok(())
     }
 }
@@ -711,17 +773,62 @@ impl Database {
         no_writer(&mut tx, id).await?;
         match t.status {
             TaskStatus::GeneratingGoal => {
-                let jid:String=sqlx::query_scalar("SELECT id FROM jobs WHERE task_id=? AND kind IN ('goal_generate','goal_revise') AND status IN ('QUEUED','RUNNING')").bind(id).fetch_one(&mut *tx).await?;
-                // Fixture has no process or writer; stale callback is fenced by job status/revision.
-                restore(
-                    &mut tx,
-                    &t,
-                    &jid,
-                    "CANCELLED",
-                    "OPERATOR_CANCELLED",
-                    AuditActor::Operator,
-                )
-                .await?;
+                let row=sqlx::query("SELECT id,runtime_kind,status,cancel_requested FROM jobs WHERE task_id=? AND kind IN ('goal_generate','goal_revise') AND status IN ('QUEUED','RUNNING')").bind(id).fetch_one(&mut *tx).await?;
+                let jid: String = row.try_get("id")?;
+                let runtime_kind: String = row.try_get("runtime_kind")?;
+                let status: String = row.try_get("status")?;
+                let cancelled: i64 = row.try_get("cancel_requested")?;
+                if runtime_kind == "pi" {
+                    if cancelled == 0 {
+                        sqlx::query("UPDATE jobs SET cancel_requested=1,updated_at=? WHERE id=?")
+                            .bind(catalog::now())
+                            .bind(&jid)
+                            .execute(&mut *tx)
+                            .await?;
+                        if status == "QUEUED" {
+                            // No launch intent or child can exist for a queued job.
+                            restore(
+                                &mut tx,
+                                &t,
+                                &jid,
+                                "CANCELLED",
+                                "OPERATOR_CANCELLED",
+                                AuditActor::Operator,
+                            )
+                            .await?;
+                        } else {
+                            // Running worker owns actual abort/settle, child and
+                            // bridge termination. Keep generating until proof.
+                            sqlx::query(
+                                "UPDATE tasks SET revision=revision+1,updated_at=? WHERE id=?",
+                            )
+                            .bind(catalog::now())
+                            .bind(id)
+                            .execute(&mut *tx)
+                            .await?;
+                            task_record(
+                                &mut tx,
+                                id,
+                                "goal.job_cancel_requested",
+                                t.revision + 1,
+                                AuditActor::Operator,
+                                json!({"jobId":jid}),
+                            )
+                            .await?;
+                        }
+                    }
+                } else {
+                    // Fixture has no process; stale callback is fenced.
+                    restore(
+                        &mut tx,
+                        &t,
+                        &jid,
+                        "CANCELLED",
+                        "OPERATOR_CANCELLED",
+                        AuditActor::Operator,
+                    )
+                    .await?;
+                }
             }
             TaskStatus::Queued => {
                 sqlx::query("DELETE FROM queue_entries WHERE task_id=?")

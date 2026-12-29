@@ -1677,3 +1677,370 @@ async fn docker_production_nonzero_exit_is_not_pass() {
     );
     assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
 }
+
+#[tokio::test]
+async fn bridge_production_exact_broker_policy_and_revocation() {
+    // Hosted CI requires actual filesystem Unix socket. Local sandbox does not
+    // permit bind; ordinary cargo tests cover transport via UnixStream::pair.
+    if std::env::var_os("ATM_TEST_PI_SOCKET").is_none() {
+        return;
+    }
+    use atm_application::definitions::REVIEWER_POLICY;
+    use atm_infrastructure::pi_bridge::Bridge;
+    let f = Fixture::new().await;
+    let (claim, step) = broker_fixture(&f, 0, DEVELOPER_POLICY, "src").await;
+    let broker =
+        f.db.open_tool_broker(&claim.id, &claim.claim_token, &step)
+            .await
+            .unwrap();
+    let bridge = Bridge::for_execution(
+        broker,
+        &atm_domain::Id::new().to_string(),
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(
+        bridge.tool_names(),
+        "atm_read,atm_list,atm_write,atm_delete,atm_mkdir"
+    );
+    bridge.verify_readable(&f.repos[0]).await.unwrap();
+    assert!(bridge.verify_readable(&f.repos[1]).await.is_err());
+    // Actual durable step fence invalidates even a previously live capability.
+    let gate = f.db.exclusive_tool_gate().await;
+    sqlx::query("UPDATE step_runs SET status='CANCELLED' WHERE id=?")
+        .bind(&step)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    drop(gate);
+    assert!(bridge.verify_readable(&f.repos[0]).await.is_err());
+    bridge.revoke().await.unwrap();
+    let (claim, step) = broker_fixture(&f, 1, REVIEWER_POLICY, "src").await;
+    let broker =
+        f.db.open_tool_broker(&claim.id, &claim.claim_token, &step)
+            .await
+            .unwrap();
+    let bridge = Bridge::for_execution(
+        broker,
+        &atm_domain::Id::new().to_string(),
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    assert_eq!(bridge.tool_names(), "atm_read,atm_list");
+    bridge.verify_readable(&f.repos[1]).await.unwrap();
+    bridge.revoke().await.unwrap();
+}
+
+async fn running_goal_read_fixture(f: &Fixture) -> (String, String) {
+    running_goal_read_fixture_kind(f, false).await
+}
+async fn running_goal_read_fixture_kind(f: &Fixture, real: bool) -> (String, String) {
+    let source = f.temp.path().join("repo0");
+    std::fs::write(source.join("committed.txt"), "committed context").unwrap();
+    git(&source, &["add", "committed.txt"]);
+    commit(&source, "goal context");
+    let t =
+        f.db.create_task(
+            TaskCreate {
+                title: "Goal read-only fixture".into(),
+                instructions: "Inspect committed context".into(),
+                project_id: f.project.clone(),
+                repository_ids: vec![f.repos[0].clone()],
+                execution: ExecutionSelection::SingleAgent {
+                    agent_version_id: f.agent.clone(),
+                },
+                priority: Priority::Normal,
+                start_mode: StartMode::Manual,
+            },
+            "goal-read-fixture",
+        )
+        .await
+        .unwrap();
+    let (_, material) = f.db.resolve_goal_material(&t.id).await.unwrap();
+    let id = atm_domain::Id::new().to_string();
+    // This is trusted synthetic test setup, not an API or provider runtime.
+    // Production starts a durable job via the proposal coordinator.
+    let mut tx = f.db.begin().await.unwrap();
+    let now = Utc::now().to_rfc3339();
+    sqlx::query("INSERT INTO jobs(id,task_id,kind,status,request_json,created_at,updated_at,runtime_kind) VALUES(?,?,'goal_generate',?,?,?,?,?)")
+        .bind(&id).bind(&t.id).bind(if real{"QUEUED"}else{"RUNNING"}).bind(serde_json::json!({"revision":t.revision+1,"baseGoalId":null,"material":material,"feedback":null}).to_string()).bind(&now).bind(&now).bind(if real{"pi"}else{"fixture"}).execute(&mut *tx).await.unwrap();
+    if real {
+        sqlx::query("UPDATE jobs SET status='RUNNING' WHERE id=?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE tasks SET status='GENERATING_GOAL',revision=revision+1 WHERE id=?")
+        .bind(&t.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    (t.id, id)
+}
+#[tokio::test]
+async fn goal_read_broker_fences_durable_job_and_selected_commit() {
+    use atm_infrastructure::readonly_git::GoalReadBroker;
+    let f = Fixture::new().await;
+    let (_task, jid) = running_goal_read_fixture(&f).await;
+    assert!(
+        GoalReadBroker::open(&f.db, &atm_domain::Id::new().to_string())
+            .await
+            .is_err()
+    );
+    let broker = GoalReadBroker::open(&f.db, &jid).await.unwrap();
+    let source = f.temp.path().join("repo0");
+    std::fs::write(source.join("committed.txt"), "dirty later").unwrap();
+    assert_eq!(
+        broker
+            .read(&f.repos[0], "committed.txt")
+            .await
+            .unwrap()
+            .bytes,
+        b"committed context"
+    );
+    assert!(broker.read(&f.repos[1], "committed.txt").await.is_err());
+    assert!(broker.read(&f.repos[0], ".git/config").await.is_err());
+    assert!(GoalReadBroker::open(&f.db, &jid).await.is_err()); // one-use snapshot
+    sqlx::query("UPDATE jobs SET status='CANCELLED' WHERE id=?")
+        .bind(&jid)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    assert!(broker.read(&f.repos[0], "committed.txt").await.is_err());
+    assert!(broker.list(&f.repos[0], ".").await.is_err());
+    drop(broker);
+    assert!(!f.dir.path().join("read-snapshots").join(&jid).exists());
+}
+#[tokio::test]
+async fn goal_bridge_production_requires_live_readonly_job() {
+    if std::env::var_os("ATM_TEST_PI_SOCKET").is_none() {
+        return;
+    }
+    use atm_infrastructure::{pi_bridge::Bridge, readonly_git::GoalReadBroker};
+    let f = Fixture::new().await;
+    let (_task, jid) = running_goal_read_fixture(&f).await;
+    let broker = GoalReadBroker::open(&f.db, &jid).await.unwrap();
+    let bridge = Bridge::for_goal(broker, std::time::Duration::from_secs(30)).unwrap();
+    assert_eq!(bridge.tool_names(), "atm_read,atm_list");
+    bridge.verify_readable(&f.repos[0]).await.unwrap();
+    assert!(bridge.verify_readable(&f.repos[1]).await.is_err());
+    sqlx::query("UPDATE jobs SET status='CANCELLED' WHERE id=?")
+        .bind(&jid)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    assert!(bridge.verify_readable(&f.repos[0]).await.is_err());
+    bridge.revoke().await.unwrap();
+    assert!(!f.dir.path().join("read-snapshots").join(&jid).exists());
+}
+
+struct OwnedTestProcess(std::process::Child);
+impl Drop for OwnedTestProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+#[tokio::test]
+async fn real_goal_cancel_request_and_restart_retain_process_proof() {
+    use atm_application::tasks::TaskCommand;
+    use atm_infrastructure::{
+        pi_rpc::ShutdownProof,
+        process_identity::{RuntimeIdentity, StopObservation},
+        readonly_git::GoalReadBroker,
+    };
+    use std::os::unix::process::CommandExt;
+    let f = Fixture::new().await;
+    let (task, jid) = running_goal_read_fixture_kind(&f, true).await;
+    f.db.begin_pi_job_launch(&jid).await.unwrap();
+    assert!(f.db.begin_pi_job_launch(&jid).await.is_err());
+    let mut process = OwnedTestProcess(
+        std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+    );
+    let identity = RuntimeIdentity::capture_owned(process.0.id() as i32).unwrap();
+    f.db.persist_pi_job_identity(&jid, &identity).await.unwrap();
+    assert!(f.db.persist_pi_job_identity(&jid, &identity).await.is_err());
+    let t = f.db.get_task(&task).await.unwrap().item;
+    let updated =
+        f.db.stop_task(
+            &task,
+            TaskCommand {
+                revision: t.revision,
+                reason: None,
+            },
+            "cancel-pi",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        updated.status,
+        atm_application::tasks::TaskStatus::GeneratingGoal
+    );
+    let pending: i64 = sqlx::query_scalar("SELECT cancel_requested FROM jobs WHERE id=?")
+        .bind(&jid)
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(pending, 1);
+    assert!(GoalReadBroker::open(&f.db, &jid).await.is_err());
+    assert!(
+        f.db.confirm_pi_job_stopped(&jid, ShutdownProof::Uncertain, true)
+            .await
+            .is_err()
+    );
+    assert!(
+        f.db.confirm_pi_job_stopped(&jid, ShutdownProof::Stopped, false)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE jobs SET status='CANCELLED' WHERE id=?")
+            .bind(&jid)
+            .execute(f.db.pool())
+            .await
+            .is_err()
+    );
+    // Restart observes but never kills this still-live process or frees capacity.
+    f.db.close().await;
+    let reopened = Database::open(f.dir.path()).await.unwrap();
+    let row: (String, i64) = sqlx::query_as("SELECT status,stopped_confirmed FROM jobs WHERE id=?")
+        .bind(&jid)
+        .fetch_one(reopened.pool())
+        .await
+        .unwrap();
+    assert_eq!(row, ("INTERRUPTED".into(), 0));
+    assert_eq!(identity.observe_stop(), StopObservation::Uncertain);
+    process.0.kill().unwrap();
+    process.0.wait().unwrap();
+    assert_eq!(identity.observe_stop(), StopObservation::Stopped);
+    reopened.close().await;
+    let reopened = Database::open(f.dir.path()).await.unwrap();
+    let row: (String, i64) = sqlx::query_as("SELECT status,stopped_confirmed FROM jobs WHERE id=?")
+        .bind(&jid)
+        .fetch_one(reopened.pool())
+        .await
+        .unwrap();
+    assert_eq!(row, ("INTERRUPTED".into(), 1));
+    reopened.close().await;
+}
+
+#[tokio::test]
+async fn configured_real_goal_job_never_uses_fixture_or_ambient_provider() {
+    use atm_application::settings::CredentialInput;
+    use atm_infrastructure::catalog::CatalogError;
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new().await;
+    let task =
+        f.db.create_task(
+            TaskCreate {
+                title: "Real goal runtime test".into(),
+                instructions: "Plan only".into(),
+                project_id: f.project.clone(),
+                repository_ids: vec![f.repos[0].clone()],
+                execution: ExecutionSelection::SingleAgent {
+                    agent_version_id: f.agent.clone(),
+                },
+                priority: Priority::Normal,
+                start_mode: StartMode::Manual,
+            },
+            "real-goal-test",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.db.start_goal_job(&task.id, task.revision, None, None, "no-runtime", false)
+            .await,
+        Err(CatalogError::RuntimeUnavailable)
+    ));
+    // Test-only inert executable/package. It implements version probing and
+    // exits without inference, even if Unix socket binding is available on CI.
+    let runtime = f.temp.path().join("test-runtime");
+    let pkg = runtime.join("node_modules/@earendil-works/pi-coding-agent");
+    std::fs::create_dir_all(pkg.join("dist/bundle")).unwrap();
+    std::fs::write(pkg.join("package.json"),r#"{"name":"@earendil-works/pi-coding-agent","version":"1.12.0","bin":{"pi":"dist/bundle/cli.js"}}"#).unwrap();
+    std::fs::write(pkg.join("dist/bundle/cli.js"), "// inert fixture").unwrap();
+    std::fs::write(runtime.join("bridge.ts"), "// inert fixture").unwrap();
+    let node = runtime.join("node");
+    std::fs::write(
+        &node,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then printf 'v24.24.0\n'; else exit 42; fi
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+    f.db.configure_pi_runtime(&node, &runtime).await.unwrap();
+    assert!(matches!(
+        f.db.start_goal_job(&task.id, task.revision, None, None, "no-credential", false)
+            .await,
+        Err(CatalogError::RuntimeUnavailable)
+    ));
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs")
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(before, 0);
+    let provider: (String, i64) = sqlx::query_as("SELECT id,revision FROM providers LIMIT 1")
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    f.db.set_provider_credential(
+        &provider.0,
+        CredentialInput {
+            revision: provider.1,
+            credential: "fixture-not-a-secret".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let job =
+        f.db.start_goal_job(
+            &task.id,
+            task.revision,
+            None,
+            None,
+            "real-runtime-failure",
+            false,
+        )
+        .await
+        .unwrap();
+    let replay =
+        f.db.start_goal_job(
+            &task.id,
+            task.revision,
+            None,
+            None,
+            "real-runtime-failure",
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(job.id, replay.id);
+    let mut terminal = None;
+    for _ in 0..400 {
+        let value = f.db.get_goal_job(&job.id).await.unwrap();
+        if !matches!(value.status.as_str(), "QUEUED" | "RUNNING") {
+            terminal = Some(value);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let terminal = terminal.expect("inert test job should finish");
+    assert!(matches!(terminal.status.as_str(), "FAILED" | "INTERRUPTED"));
+    let kind: String = sqlx::query_scalar("SELECT runtime_kind FROM jobs WHERE id=?")
+        .bind(&job.id)
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(kind, "pi");
+    let current = f.db.get_task(&task.id).await.unwrap().item;
+    assert!(current.current_goal.is_none());
+    let secrets_in_job:i64=sqlx::query_scalar("SELECT count(*) FROM jobs WHERE request_json LIKE '%fixture-not-a-secret%' OR result_json LIKE '%fixture-not-a-secret%' OR error_code LIKE '%fixture-not-a-secret%'").fetch_one(f.db.pool()).await.unwrap();
+    assert_eq!(secrets_in_job, 0);
+}

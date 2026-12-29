@@ -7,3 +7,5 @@
 *.tsbuildinfo
 __pycache__/
 /artifacts/
+
+/runtime/pi/node_modules/

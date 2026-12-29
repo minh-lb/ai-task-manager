@@ -96,6 +96,8 @@ pub struct ToolBroker {
     claim_token: String,
     step_run: String,
     binding: Binding,
+    write_allowed: bool,
+    provider: atm_application::goals::MaterialProvider,
 }
 pub(crate) fn valid_id(id: &str) -> bool {
     id.parse::<Id>().is_ok_and(|i| i.to_string() == id)
@@ -307,6 +309,21 @@ impl Database {
         let _gate = self.exclusive_tool_gate().await;
         let mut tx = self.pool().begin().await?;
         let auth = authorize(&mut tx, execution, claim_token, step_run).await?;
+        let agent = auth
+            .envelope
+            .execution
+            .agents
+            .iter()
+            .find(|a| a.agent_version_id == auth.binding.agent_id)
+            .ok_or(BrokerError::ScopeDenied)?;
+        let provider = auth
+            .envelope
+            .policies
+            .providers
+            .iter()
+            .find(|p| p.provider_id == agent.provider_id && p.model == agent.model)
+            .cloned()
+            .ok_or(BrokerError::ScopeDenied)?;
         tx.commit().await?;
         Ok(ToolBroker {
             db: self.clone(),
@@ -314,10 +331,18 @@ impl Database {
             claim_token: claim_token.into(),
             step_run: step_run.into(),
             binding: auth.binding,
+            write_allowed: auth.policy.write_approved_scope,
+            provider,
         })
     }
 }
 impl ToolBroker {
+    pub(crate) fn write_allowed(&self) -> bool {
+        self.write_allowed
+    }
+    pub(crate) fn approved_provider(&self) -> &atm_application::goals::MaterialProvider {
+        &self.provider
+    }
     async fn operate<T: Send + 'static>(
         &self,
         repo: &str,
