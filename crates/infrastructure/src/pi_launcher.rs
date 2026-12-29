@@ -646,6 +646,12 @@ mod tests {
         std::fs::write(&manifest,r#"{"name":"@earendil-works/pi-coding-agent","version":"0.0.0","bin":{"pi":"dist/bundle/cli.js"}}"#).unwrap();
         assert!(RuntimeBundle::open(&node, t.path()).await.is_err());
         std::fs::write(&manifest,r#"{"name":"@earendil-works/pi-coding-agent","version":"1.12.0","bin":{"pi":"dist/bundle/cli.js"}}"#).unwrap();
+        std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(
+            RuntimeBundle::open(&node, t.path()).await.is_err(),
+            "group-writable runtime must not execute"
+        );
+        std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let bundle = RuntimeBundle::open(&node, t.path()).await.unwrap();
         let temp = tempfile::tempdir().unwrap();
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();

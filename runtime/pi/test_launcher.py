@@ -70,7 +70,14 @@ def main():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         env = dict(os.environ)
-        env.update(ATM_TEST_PI_ROOT=str(ROOT), ATM_TEST_PI_NODE=str(Path(shutil.which("node")).resolve()))
+        # CI explicitly supplies a private installed bundle; local developer
+        # verification defaults to the trusted checkout package.
+        env.setdefault("ATM_TEST_PI_ROOT", str(ROOT))
+        env.setdefault("ATM_TEST_PI_NODE", str(Path(shutil.which("node")).resolve()))
+        bundle = Path(env["ATM_TEST_PI_ROOT"])
+        package = bundle / "node_modules/@earendil-works/pi-coding-agent"
+        for label, path in [("runtime",bundle),("node",Path(env["ATM_TEST_PI_NODE"])),("node_modules",bundle/"node_modules"),("package",package),("manifest",package/"package.json"),("cli",package/"dist/bundle/cli.js")]:
+            print(f"fixture {label} mode: {path.stat().st_mode & 0o777:o}", flush=True)
         env["ATM_TEST_PI_BRIDGE_URL" if BRIDGE else "ATM_TEST_PI_FIXTURE_URL"] = f"http://127.0.0.1:{server.server_port}/v1"
         if UNAVAILABLE:
             env["ATM_TEST_PI_BRIDGE_UNAVAILABLE"] = "1"
