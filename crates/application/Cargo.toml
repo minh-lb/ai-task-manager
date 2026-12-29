@@ -9,3 +9,4 @@ atm-domain = { path = "../domain" }
 serde.workspace = true
 serde_json.workspace = true
 utoipa.workspace = true
+zeroize = "1.9.2"

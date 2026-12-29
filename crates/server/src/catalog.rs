@@ -18,7 +18,7 @@ impl From<CatalogError> for ApiError {
             CatalogError::Invalid => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "VALIDATION_FAILED",
-                "Invalid catalog input, Git repository, branch or check configuration",
+                "Invalid input or resource configuration",
             ),
             CatalogError::Cursor => (
                 StatusCode::BAD_REQUEST,
@@ -55,17 +55,19 @@ impl From<CatalogError> for ApiError {
         Self::new(status, code, message)
     }
 }
-fn json<T>(input: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
+pub(super) fn json<T>(input: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
     input
         .map(|Json(v)| v)
         .map_err(|e| ApiError::new(e.status(), "VALIDATION_FAILED", "Invalid request body"))
 }
-fn query(input: Result<Query<CatalogQuery>, QueryRejection>) -> Result<CatalogQuery, ApiError> {
+pub(super) fn query(
+    input: Result<Query<CatalogQuery>, QueryRejection>,
+) -> Result<CatalogQuery, ApiError> {
     input
         .map(|Query(q)| q)
         .map_err(|_| CatalogError::Cursor.into())
 }
-fn id(raw: &str) -> Result<String, ApiError> {
+pub(super) fn id(raw: &str) -> Result<String, ApiError> {
     raw.parse::<Id>().map(|v| v.to_string()).map_err(|_| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -74,7 +76,7 @@ fn id(raw: &str) -> Result<String, ApiError> {
         )
     })
 }
-fn key(headers: &HeaderMap) -> Result<&str, ApiError> {
+pub(super) fn key(headers: &HeaderMap) -> Result<&str, ApiError> {
     one(headers, "idempotency-key")
         .filter(|k| {
             !k.is_empty()

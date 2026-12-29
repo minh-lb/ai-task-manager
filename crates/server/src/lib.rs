@@ -25,6 +25,7 @@ use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
 
 mod catalog;
+mod settings;
 
 const BOOTSTRAP_TTL: Duration = Duration::from_secs(300);
 const SESSION_TTL: Duration = Duration::from_secs(8 * 60 * 60);
@@ -402,6 +403,7 @@ fn base_router() -> Router<AppState> {
         .route("/api/v1/session/logout", post(logout))
         .route("/api/v1/events", get(events))
         .merge(catalog::routes())
+        .merge(settings::routes())
         .route("/api/{*rest}", get(api_not_found).post(api_not_found))
         .layer(DefaultBodyLimit::max(256 * 1024))
 }
@@ -439,7 +441,17 @@ pub fn router_with_web(state: AppState, web: &std::path::Path, csp: HeaderValue)
         catalog::create_repository,
         catalog::get_repository,
         catalog::patch_repository,
-        catalog::archive_repository
+        catalog::archive_repository,
+        settings::get_general,
+        settings::patch_general,
+        settings::provider_capabilities,
+        settings::list_providers,
+        settings::create_provider,
+        settings::get_provider,
+        settings::patch_provider,
+        settings::archive_provider,
+        settings::set_credential,
+        settings::remove_credential
     ),
     components(schemas(
         HealthResponse,
