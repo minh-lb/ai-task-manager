@@ -5,7 +5,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -69,6 +69,44 @@ impl SecretStore {
         self.path(reference)
             .and_then(|p| private_secret(&p))
             .is_ok()
+    }
+    /// Internal runtime only. No API response or persisted snapshot receives these bytes.
+    pub(crate) fn read_for_runtime(
+        &self,
+        reference: &str,
+    ) -> io::Result<zeroize::Zeroizing<String>> {
+        use rustix::fs::{Mode, OFlags, openat};
+        let _ = self.path(reference)?;
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&self.root)?;
+        let m = dir.metadata()?;
+        if !m.is_dir() || m.uid() != crate::effective_uid() || m.permissions().mode() & 0o077 != 0 {
+            return Err(denied());
+        }
+        let file = File::from(openat(
+            &dir,
+            reference,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        let m = file.metadata()?;
+        if !m.is_file()
+            || m.uid() != crate::effective_uid()
+            || m.permissions().mode() & 0o077 != 0
+            || m.nlink() != 1
+            || !(1..=4096).contains(&m.len())
+        {
+            return Err(denied());
+        }
+        let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(4097));
+        file.take(4097).read_to_end(&mut bytes)?;
+        let value = std::str::from_utf8(&bytes).map_err(|_| denied())?;
+        if !atm_application::settings::valid_credential(value) {
+            return Err(denied());
+        }
+        Ok(zeroize::Zeroizing::new(value.to_owned()))
     }
     pub(crate) fn stage(&self, credential: &str) -> io::Result<String> {
         let reference = Id::new().to_string();

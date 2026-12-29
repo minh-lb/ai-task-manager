@@ -66,6 +66,13 @@ jobs:
         run: |
           cargo build --locked -p atm-infrastructure --example pi_rpc_fixture
           python3 spikes/m0/smoke_rpc.py target/debug/examples/pi_rpc_fixture
+      - name: Install locked production Pi runtime
+        working-directory: runtime/pi
+        run: |
+          npm ci --no-audit --no-fund
+          test "$(./node_modules/.bin/pi --version)" = 1.12.0
+      - name: Verify private pinned launcher against local fixture
+        run: python3 runtime/pi/test_launcher.py
       - name: Build Next static export and serve via Rust
         working-directory: spikes/m0
         run: |
