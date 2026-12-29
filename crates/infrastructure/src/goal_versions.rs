@@ -24,7 +24,11 @@ struct Proposal {
     material: MaterialContext,
     feedback: Option<String>,
 }
-async fn version(tx: &mut Transaction<'_, Sqlite>, id: &str, number: i64) -> Result<GoalVersion> {
+pub(crate) async fn version(
+    tx: &mut Transaction<'_, Sqlite>,
+    id: &str,
+    number: i64,
+) -> Result<GoalVersion> {
     let r=sqlx::query("SELECT g.*, t.current_goal_id=g.id AS is_current,a.approved_at FROM goal_versions g JOIN tasks t ON t.id=g.task_id LEFT JOIN goal_approvals a ON a.goal_id=g.id WHERE g.task_id=? AND g.version=?").bind(id).bind(number).fetch_optional(&mut **tx).await?.ok_or(CatalogError::NotFound)?;
     let approved_at: Option<String> = r.try_get("approved_at")?;
     let value = GoalVersion {
@@ -85,7 +89,7 @@ fn check_draft(t: &Task, revision: i64, base: Option<i64>) -> Result<()> {
         _ => Err(CatalogError::InUse),
     }
 }
-async fn require_material(
+pub(crate) async fn require_material(
     tx: &mut Transaction<'_, Sqlite>,
     t: &Task,
     ctx: &MaterialContext,

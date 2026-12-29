@@ -1,0 +1,1679 @@
+//! T-15/T-14: actual SQLite, registered real Git fixtures, no runtime process.
+use atm_application::{
+    catalog::{CreateProject, RepositoryInput},
+    definitions::{AgentConfig, DEVELOPER_POLICY},
+    goals::{ApproveGoal, EditGoal},
+    settings::{PatchGeneral, ProviderInput, ProviderKind},
+    tasks::{ExecutionSelection, Priority, StartMode, Task, TaskCreate},
+};
+use atm_infrastructure::{DataDirectory, Database};
+use chrono::{Duration, Utc};
+use std::{path::Path, process::Command};
+use tempfile::TempDir;
+
+fn git(path: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+fn commit(path: &Path, message: &str) {
+    git(
+        path,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            message,
+        ],
+    );
+}
+struct Fixture {
+    temp: TempDir,
+    dir: DataDirectory,
+    db: Database,
+    project: String,
+    other: String,
+    agent: String,
+    repos: Vec<String>,
+    alias: String,
+}
+impl Fixture {
+    async fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = DataDirectory::open(&temp.path().join("data")).unwrap();
+        let db = Database::open(dir.path()).await.unwrap();
+        let project = db
+            .create_project(
+                CreateProject {
+                    name: "Main".into(),
+                },
+                "p",
+            )
+            .await
+            .unwrap()
+            .id;
+        let other = db
+            .create_project(
+                CreateProject {
+                    name: "Other".into(),
+                },
+                "p2",
+            )
+            .await
+            .unwrap()
+            .id;
+        let provider = db
+            .create_provider(
+                ProviderInput {
+                    name: "Fixture".into(),
+                    kind: ProviderKind::Openai,
+                    endpoint: "https://api.openai.com/v1".into(),
+                    model: "gpt-5.2".into(),
+                },
+                "provider",
+            )
+            .await
+            .unwrap();
+        let agent = db
+            .create_agent(
+                AgentConfig {
+                    name: "Developer".into(),
+                    provider_id: provider.id,
+                    model: "gpt-5.2".into(),
+                    system_prompt: "Implement approved changes".into(),
+                    skill_version_ids: vec![],
+                    tool_policy_id: DEVELOPER_POLICY.into(),
+                    timeout_seconds: 600,
+                },
+                "agent",
+            )
+            .await
+            .unwrap()
+            .latest_version
+            .id;
+        let mut repos = vec![];
+        for i in 0..4 {
+            let p = temp.path().join(format!("repo{i}"));
+            std::fs::create_dir(&p).unwrap();
+            git(&p, &["init", "-b", "main"]);
+            commit(&p, "base");
+            let r = db
+                .create_repository(
+                    &project,
+                    RepositoryInput {
+                        name: format!("Repo {i}"),
+                        path: p.to_str().unwrap().into(),
+                        default_branch: "main".into(),
+                        checks: vec![],
+                    },
+                    &format!("repo{i}"),
+                )
+                .await
+                .unwrap();
+            repos.push(r.id);
+        }
+        let alias = db
+            .create_repository(
+                &other,
+                RepositoryInput {
+                    name: "Physical alias".into(),
+                    path: temp.path().join("repo0").to_str().unwrap().into(),
+                    default_branch: "main".into(),
+                    checks: vec![],
+                },
+                "alias",
+            )
+            .await
+            .unwrap()
+            .id;
+        Self {
+            temp,
+            dir,
+            db,
+            project,
+            other,
+            agent,
+            repos,
+            alias,
+        }
+    }
+    async fn task(
+        &self,
+        title: &str,
+        project: &str,
+        repos: Vec<String>,
+        priority: Priority,
+        start_mode: StartMode,
+    ) -> Task {
+        let t = self
+            .db
+            .create_task(
+                TaskCreate {
+                    title: title.into(),
+                    instructions: "Implement a small change".into(),
+                    project_id: project.into(),
+                    repository_ids: repos,
+                    execution: ExecutionSelection::SingleAgent {
+                        agent_version_id: self.agent.clone(),
+                    },
+                    priority,
+                    start_mode,
+                },
+                title,
+            )
+            .await
+            .unwrap();
+        let job = self
+            .db
+            .start_goal_job(&t.id, 1, None, None, title, true)
+            .await
+            .unwrap();
+        for _ in 0..250 {
+            let j = self.db.get_goal_job(&job.id).await.unwrap();
+            if j.status == "SUCCEEDED" {
+                break;
+            }
+            assert!(matches!(j.status.as_str(), "QUEUED" | "RUNNING"), "{j:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let g = self.db.get_goal_version(&t.id, 1).await.unwrap();
+        let mut goal = g.envelope.goal;
+        goal.constraints = vec![];
+        self.db
+            .edit_goal(
+                &t.id,
+                EditGoal {
+                    revision: 3,
+                    base_version: 1,
+                    goal,
+                },
+                title,
+            )
+            .await
+            .unwrap();
+        let v = self.db.get_goal_version(&t.id, 2).await.unwrap();
+        self.db
+            .approve_goal(
+                &t.id,
+                ApproveGoal {
+                    revision: 4,
+                    version: 2,
+                    hash: v.hash,
+                },
+                title,
+            )
+            .await
+            .unwrap()
+    }
+    async fn cap(&self, n: i64) {
+        let mut general = self.db.general_settings().await.unwrap();
+        general.settings.concurrency = n;
+        self.db
+            .patch_general_settings(PatchGeneral {
+                revision: general.revision,
+                settings: general.settings,
+            })
+            .await
+            .unwrap();
+    }
+}
+async fn count(db: &Database, sql: &str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(db.pool()).await.unwrap()
+}
+#[tokio::test]
+async fn priority_aging_manual_disabled_and_atomic_physical_locking() {
+    let f = Fixture::new().await;
+    let a = f
+        .task(
+            "old low",
+            &f.project,
+            vec![f.repos[0].clone(), f.repos[1].clone()],
+            Priority::Low,
+            StartMode::Auto,
+        )
+        .await;
+    let b = f
+        .task(
+            "alias",
+            &f.other,
+            vec![f.alias.clone()],
+            Priority::High,
+            StartMode::Auto,
+        )
+        .await;
+    let c = f
+        .task(
+            "unrelated",
+            &f.project,
+            vec![f.repos[2].clone()],
+            Priority::High,
+            StartMode::Auto,
+        )
+        .await;
+    let manual = f
+        .task(
+            "manual",
+            &f.project,
+            vec![f.repos[3].clone()],
+            Priority::High,
+            StartMode::Manual,
+        )
+        .await;
+    let now = Utc::now() + Duration::seconds(1);
+    sqlx::query("UPDATE queue_entries SET enqueued_at=? WHERE task_id=?")
+        .bind((now - Duration::minutes(61)).to_rfc3339())
+        .bind(&a.id)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    f.cap(2).await;
+    let first = f.db.claim_next(now).await.unwrap().unwrap();
+    assert_eq!(first.task_id, a.id);
+    assert_eq!(first.repositories.len(), 2);
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+    let second = f.db.claim_next(now).await.unwrap().unwrap();
+    assert_eq!(second.task_id, c.id);
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 3);
+    assert!(f.db.claim_next(now).await.unwrap().is_none());
+    assert_eq!(
+        f.db.get_task(&b.id).await.unwrap().item.status.as_str(),
+        "QUEUED"
+    );
+    assert_eq!(
+        f.db.get_task(&manual.id)
+            .await
+            .unwrap()
+            .item
+            .status
+            .as_str(),
+        "QUEUED"
+    );
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM executions WHERE status='PREPARING'"
+        )
+        .await,
+        2
+    );
+    assert!(
+        first
+            .repositories
+            .iter()
+            .all(|r| !r.workspace_path.exists())
+    );
+    // No process, no filesystem provisioning, no source modification by a claim.
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM execution_repositories WHERE provisioning_status='PENDING'"
+        )
+        .await,
+        3
+    );
+    assert!(
+        !f.db
+            .heartbeat_claim(&first.id, "bad-token", now)
+            .await
+            .unwrap()
+    );
+    assert!(
+        f.db.heartbeat_claim(&first.id, &first.claim_token, now)
+            .await
+            .unwrap()
+    );
+    assert_eq!(f.db.integrity().await.unwrap(), "ok");
+}
+#[tokio::test]
+async fn competing_claims_capacity_reduction_and_restart_retain_uncertain_locks() {
+    let f = Fixture::new().await;
+    let a = f
+        .task(
+            "one",
+            &f.project,
+            vec![f.repos[0].clone(), f.repos[1].clone()],
+            Priority::High,
+            StartMode::Auto,
+        )
+        .await;
+    let b = f
+        .task(
+            "two",
+            &f.project,
+            vec![f.repos[1].clone(), f.repos[2].clone()],
+            Priority::Normal,
+            StartMode::Auto,
+        )
+        .await;
+    let c = f
+        .task(
+            "three",
+            &f.project,
+            vec![f.repos[3].clone()],
+            Priority::Low,
+            StartMode::Auto,
+        )
+        .await;
+    f.cap(1).await;
+    let now = Utc::now() + Duration::seconds(1);
+    let (x, y) = tokio::join!(f.db.claim_next(now), f.db.claim_next(now));
+    let winners = [x.unwrap(), y.unwrap()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    assert_eq!(winners.len(), 1);
+    assert_eq!(winners[0].task_id, a.id);
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+    f.cap(2).await;
+    let other = f.db.claim_next(now).await.unwrap().unwrap();
+    assert_eq!(other.task_id, c.id);
+    f.cap(1).await;
+    assert!(f.db.claim_next(now).await.unwrap().is_none());
+    f.db.close().await;
+    let db = Database::open(f.dir.path()).await.unwrap();
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM executions WHERE status='INTERRUPTED' AND stopped_confirmed=0"
+        )
+        .await,
+        2
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM repo_locks").await, 3);
+    assert_eq!(
+        db.get_task(&a.id).await.unwrap().item.status.as_str(),
+        "INTERRUPTED"
+    );
+    assert_eq!(
+        db.get_task(&b.id).await.unwrap().item.status.as_str(),
+        "QUEUED"
+    );
+    assert!(
+        !db.heartbeat_claim(&winners[0].id, &winners[0].claim_token, now)
+            .await
+            .unwrap()
+    );
+    assert!(db.claim_next(now).await.unwrap().is_none());
+    assert_eq!(db.integrity().await.unwrap(), "ok");
+}
+#[tokio::test]
+async fn drift_blocks_without_provision_and_unrelated_candidate_can_claim() {
+    let f = Fixture::new().await;
+    let a = f
+        .task(
+            "stale",
+            &f.project,
+            vec![f.repos[0].clone()],
+            Priority::High,
+            StartMode::Auto,
+        )
+        .await;
+    let b = f
+        .task(
+            "fresh",
+            &f.project,
+            vec![f.repos[1].clone()],
+            Priority::Normal,
+            StartMode::Auto,
+        )
+        .await;
+    commit(&f.temp.path().join("repo0"), "advance");
+    let now = Utc::now() + Duration::seconds(1);
+    let claimed = f.db.claim_next(now).await.unwrap().unwrap();
+    assert_eq!(claimed.task_id, b.id);
+    let stale = f.db.get_task(&a.id).await.unwrap().item;
+    assert_eq!(stale.status.as_str(), "BLOCKED");
+    assert_eq!(stale.blocked_reason.as_deref(), Some("MATERIAL_CHANGED"));
+    assert_eq!(count(&f.db,"SELECT count(*) FROM queue_entries WHERE enabled=0 AND blocked_reason='MATERIAL_CHANGED'").await,1);
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 1);
+    assert_eq!(count(&f.db, "SELECT count(*) FROM executions").await, 1);
+}
+#[tokio::test]
+async fn idle_confirmed_slot_released_but_lock_retained_and_not_before_respected() {
+    let f = Fixture::new().await;
+    let one = f
+        .task(
+            "idle",
+            &f.project,
+            vec![f.repos[0].clone()],
+            Priority::High,
+            StartMode::Auto,
+        )
+        .await;
+    let other = f
+        .task(
+            "other",
+            &f.other,
+            vec![f.alias.clone()],
+            Priority::High,
+            StartMode::Auto,
+        )
+        .await;
+    let delayed = f
+        .task(
+            "delayed",
+            &f.project,
+            vec![f.repos[2].clone()],
+            Priority::High,
+            StartMode::Auto,
+        )
+        .await;
+    let eventual = f
+        .task(
+            "manual",
+            &f.project,
+            vec![f.repos[3].clone()],
+            Priority::Low,
+            StartMode::Manual,
+        )
+        .await;
+    f.cap(1).await;
+    let now = Utc::now() + Duration::seconds(1);
+    sqlx::query("UPDATE queue_entries SET not_before=? WHERE task_id=?")
+        .bind((now + Duration::minutes(10)).to_rfc3339())
+        .bind(&delayed.id)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    let a = f.db.claim_next(now).await.unwrap().unwrap();
+    assert_eq!(a.task_id, one.id);
+    assert!(
+        !f.db
+            .heartbeat_claim(&a.id, &a.claim_token, now - Duration::seconds(1))
+            .await
+            .unwrap()
+    );
+    // A later verifier has confirmed no writer; keep its physical lock while idle.
+    sqlx::query(
+        "UPDATE executions SET status='AWAITING_ACCEPTANCE',stopped_confirmed=1 WHERE id=?",
+    )
+    .bind(&a.id)
+    .execute(f.db.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE tasks SET status='AWAITING_ACCEPTANCE' WHERE id=?")
+        .bind(&one.id)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    assert!(f.db.claim_next(now).await.unwrap().is_none());
+    f.db.queue_command(
+        &eventual.id,
+        atm_application::tasks::TaskCommand {
+            revision: eventual.revision,
+            reason: None,
+        },
+        "enable-manual",
+        false,
+    )
+    .await
+    .unwrap();
+    // Run enqueues using actual clock; advance test clock slightly to avoid fixture timing.
+    let b =
+        f.db.claim_next(Utc::now() + Duration::seconds(2))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(b.task_id, eventual.id);
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+    assert_eq!(
+        f.db.get_task(&other.id).await.unwrap().item.status.as_str(),
+        "QUEUED"
+    );
+    assert_eq!(
+        f.db.get_task(&delayed.id)
+            .await
+            .unwrap()
+            .item
+            .status
+            .as_str(),
+        "QUEUED"
+    );
+}
+
+#[tokio::test]
+async fn private_worktrees_pin_base_and_never_touch_dirty_sources() {
+    use atm_infrastructure::workspace::ProvisionOutcome;
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new().await;
+    let original = f.temp.path().join("repo0");
+    std::fs::create_dir(original.join("src")).unwrap();
+    std::fs::write(original.join("src/raw.bin"), [0, 255, 13, 10, 7]).unwrap();
+    std::fs::write(original.join("src/run.sh"), b"#!/bin/sh\necho fixture\n").unwrap();
+    std::fs::set_permissions(
+        original.join("src/run.sh"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(
+        original.join(".gitattributes"),
+        b"*.bin filter=fixture -text\n",
+    )
+    .unwrap();
+    git(&original, &["add", "."]);
+    commit(&original, "content");
+    // Source smudge filter is deliberately configured after committing, and must never run.
+    let sentinel = f.temp.path().join("filter-ran");
+    git(
+        &original,
+        &[
+            "config",
+            "filter.fixture.smudge",
+            &format!("touch {}; cat", sentinel.to_str().unwrap()),
+        ],
+    );
+
+    let t = f
+        .task(
+            "workspaces",
+            &f.project,
+            vec![f.repos[0].clone(), f.repos[1].clone()],
+            Priority::High,
+            StartMode::Auto,
+        )
+        .await;
+    let now = Utc::now() + Duration::seconds(1);
+    let c = f.db.claim_next(now).await.unwrap().unwrap();
+    let pinned = c
+        .repositories
+        .iter()
+        .find(|r| r.repository_id == f.repos[0])
+        .unwrap();
+    // Source advances AFTER claim; dirty and untracked bytes must never enter the worktree.
+    commit(&original, "later branch");
+    git(&original, &["branch", "-m", "moved-after-claim"]);
+    std::fs::write(original.join("src/raw.bin"), b"dirty original").unwrap();
+    std::fs::write(original.join("untracked"), b"private working copy").unwrap();
+    let before = Command::new("git")
+        .arg("-C")
+        .arg(&original)
+        .args(["status", "--porcelain=v1", "-z"])
+        .output()
+        .unwrap()
+        .stdout;
+    assert!(f.db.provision_claim(&c.id, "wrong-token").await.is_err());
+    let outcome = f.db.provision_claim(&c.id, &c.claim_token).await.unwrap();
+    assert_eq!(outcome, ProvisionOutcome::Ready);
+    assert_eq!(
+        std::fs::read(pinned.workspace_path.join("src/raw.bin")).unwrap(),
+        [0, 255, 13, 10, 7]
+    );
+    assert_ne!(
+        std::fs::metadata(pinned.workspace_path.join("src/run.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o100,
+        0
+    );
+    assert!(!pinned.workspace_path.join("untracked").exists());
+    assert!(!sentinel.exists());
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(
+        std::fs::metadata(pinned.workspace_path.join("src/raw.bin"))
+            .unwrap()
+            .nlink(),
+        1
+    );
+    let private_status = Command::new("git")
+        .arg("-C")
+        .arg(&pinned.workspace_path)
+        .args(["status", "--porcelain=v1", "-z"])
+        .output()
+        .unwrap();
+    assert!(private_status.status.success() && private_status.stdout.is_empty());
+
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(&pinned.workspace_path)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(head.stdout).unwrap().trim(),
+        pinned.base_commit
+    );
+    let branch = Command::new("git")
+        .arg("-C")
+        .arg(&pinned.workspace_path)
+        .args(["branch", "--show-current"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(branch.stdout).unwrap().trim(),
+        pinned.working_branch
+    );
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&original)
+        .args(["status", "--porcelain=v1", "-z"])
+        .output()
+        .unwrap()
+        .stdout;
+    assert_eq!(before, status);
+    assert_eq!(
+        std::fs::read(original.join("src/raw.bin")).unwrap(),
+        b"dirty original"
+    );
+    let branches = Command::new("git")
+        .arg("-C")
+        .arg(&original)
+        .args(["branch", "--list", "atm/*"])
+        .output()
+        .unwrap();
+    assert!(branches.stdout.is_empty());
+    assert_eq!(
+        f.db.get_task(&t.id).await.unwrap().item.status.as_str(),
+        "RUNNING"
+    );
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM execution_repositories WHERE provisioning_status='CREATED'"
+        )
+        .await,
+        2
+    );
+    assert_eq!(count(&f.db,"SELECT count(*) FROM executions WHERE provisioned_at IS NOT NULL AND status='PREPARING'").await,1);
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+    assert!(f.db.provision_claim(&c.id, &c.claim_token).await.is_err());
+    assert_eq!(f.db.integrity().await.unwrap(), "ok");
+    f.db.close().await;
+    let reopened = Database::open(f.dir.path()).await.unwrap();
+    assert_eq!(
+        reopened.get_task(&t.id).await.unwrap().item.status.as_str(),
+        "INTERRUPTED"
+    );
+    assert_eq!(count(&reopened, "SELECT count(*) FROM repo_locks").await, 2);
+    assert!(pinned.workspace_path.exists());
+}
+#[tokio::test]
+async fn second_repository_symlink_failure_rolls_back_only_owned_artifacts() {
+    use atm_infrastructure::workspace::ProvisionOutcome;
+    let f = Fixture::new().await;
+    // Determine physical order so the second repository is the failing one.
+    let keys: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id,common_dir_key FROM repositories WHERE project_id=? ORDER BY common_dir_key",
+    )
+    .bind(&f.project)
+    .fetch_all(f.db.pool())
+    .await
+    .unwrap();
+    let first = keys[0].0.clone();
+    let second = keys[1].0.clone();
+    let source: String = sqlx::query_scalar("SELECT canonical_path FROM repositories WHERE id=?")
+        .bind(&second)
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    std::os::unix::fs::symlink(
+        "/nonexistent/fixture",
+        Path::new(&source).join("unsafe-link"),
+    )
+    .unwrap();
+    git(Path::new(&source), &["add", "unsafe-link"]);
+    commit(Path::new(&source), "link");
+    let t = f
+        .task(
+            "rollback",
+            &f.project,
+            vec![first, second],
+            Priority::High,
+            StartMode::Auto,
+        )
+        .await;
+    let c =
+        f.db.claim_next(Utc::now() + Duration::seconds(1))
+            .await
+            .unwrap()
+            .unwrap();
+    let root = c.repositories[0]
+        .workspace_path
+        .parent()
+        .unwrap()
+        .to_owned();
+    let outcome = f.db.provision_claim(&c.id, &c.claim_token).await.unwrap();
+    assert_eq!(outcome, ProvisionOutcome::Failed);
+    assert!(!root.exists());
+    assert!(
+        Path::new(&source)
+            .join("unsafe-link")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM execution_repositories WHERE provisioning_status='REMOVED'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 0);
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM executions WHERE stopped_confirmed=1 AND status='FAILED'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        f.db.get_task(&t.id).await.unwrap().item.status.as_str(),
+        "FAILED"
+    );
+}
+#[tokio::test]
+async fn preexisting_workspace_preserved_and_concurrent_provision_is_fenced() {
+    use atm_infrastructure::workspace::ProvisionOutcome;
+    use std::os::unix::fs::DirBuilderExt;
+    let f = Fixture::new().await;
+    let t = f
+        .task(
+            "preserve",
+            &f.project,
+            vec![f.repos[0].clone()],
+            Priority::High,
+            StartMode::Auto,
+        )
+        .await;
+    let c =
+        f.db.claim_next(Utc::now() + Duration::seconds(1))
+            .await
+            .unwrap()
+            .unwrap();
+    let root = c.repositories[0].workspace_path.parent().unwrap();
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(root)
+        .unwrap();
+    std::fs::write(root.join("sentinel"), b"unknown ownership").unwrap();
+    let (a, b) = tokio::join!(
+        f.db.provision_claim(&c.id, &c.claim_token),
+        f.db.provision_claim(&c.id, &c.claim_token)
+    );
+    let results = [a, b];
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| matches!(r, Ok(ProvisionOutcome::Interrupted)))
+            .count(),
+        1
+    );
+    assert_eq!(results.iter().filter(|r| r.is_err()).count(), 1);
+    assert_eq!(
+        std::fs::read(root.join("sentinel")).unwrap(),
+        b"unknown ownership"
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 1);
+    assert_eq!(
+        f.db.get_task(&t.id).await.unwrap().item.status.as_str(),
+        "INTERRUPTED"
+    );
+}
+
+async fn broker_fixture(
+    f: &Fixture,
+    repo_index: usize,
+    policy: &str,
+    prefix: &str,
+) -> (atm_infrastructure::scheduler::Claim, String) {
+    let source = f.temp.path().join(format!("repo{repo_index}"));
+    std::fs::create_dir(source.join("src")).unwrap();
+    std::fs::create_dir(source.join("src2")).unwrap();
+    std::fs::write(source.join("src/file"), b"original").unwrap();
+    std::fs::write(source.join("src2/secret"), b"out-of-scope").unwrap();
+    git(&source, &["add", "."]);
+    commit(&source, "broker fixture");
+    let provider: String = sqlx::query_scalar("SELECT id FROM providers LIMIT 1")
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    let key = format!("broker-agent-{repo_index}");
+    let agent =
+        f.db.create_agent(
+            AgentConfig {
+                name: key.clone(),
+                provider_id: provider,
+                model: "gpt-5.2".into(),
+                system_prompt: "Use only approved tools".into(),
+                skill_version_ids: vec![],
+                tool_policy_id: policy.into(),
+                timeout_seconds: 600,
+            },
+            &key,
+        )
+        .await
+        .unwrap()
+        .latest_version
+        .id;
+    let title = format!("broker-task-{repo_index}");
+    let t =
+        f.db.create_task(
+            TaskCreate {
+                title: title.clone(),
+                instructions: "Fixture".into(),
+                project_id: f.project.clone(),
+                repository_ids: vec![f.repos[repo_index].clone()],
+                execution: ExecutionSelection::SingleAgent {
+                    agent_version_id: agent.clone(),
+                },
+                priority: Priority::High,
+                start_mode: StartMode::Auto,
+            },
+            &title,
+        )
+        .await
+        .unwrap();
+    let j =
+        f.db.start_goal_job(&t.id, 1, None, None, &title, true)
+            .await
+            .unwrap();
+    for _ in 0..250 {
+        let j = f.db.get_goal_job(&j.id).await.unwrap();
+        if j.status == "SUCCEEDED" {
+            break;
+        }
+        assert!(matches!(j.status.as_str(), "QUEUED" | "RUNNING"), "{j:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let v = f.db.get_goal_version(&t.id, 1).await.unwrap();
+    let mut goal = v.envelope.goal;
+    goal.constraints = vec![];
+    goal.scope[0].allowed_prefixes = vec![prefix.into()];
+    f.db.edit_goal(
+        &t.id,
+        EditGoal {
+            revision: 3,
+            base_version: 1,
+            goal,
+        },
+        &title,
+    )
+    .await
+    .unwrap();
+    let v = f.db.get_goal_version(&t.id, 2).await.unwrap();
+    f.db.approve_goal(
+        &t.id,
+        ApproveGoal {
+            revision: 4,
+            version: 2,
+            hash: v.hash,
+        },
+        &title,
+    )
+    .await
+    .unwrap();
+    let c =
+        f.db.claim_next(Utc::now() + Duration::seconds(1))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(c.task_id, t.id);
+    assert_eq!(
+        f.db.provision_claim(&c.id, &c.claim_token).await.unwrap(),
+        atm_infrastructure::workspace::ProvisionOutcome::Ready
+    );
+    // Trusted coordinator transition is injected only in this fixture, not via an HTTP route.
+    sqlx::query("UPDATE executions SET status='RUNNING' WHERE id=?")
+        .bind(&c.id)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    let step = atm_domain::Id::new().to_string();
+    sqlx::query("INSERT INTO step_runs(id,execution_id,step_id,attempt,kind,agent_version_id,status) VALUES(?,?,'agent',1,'agent',?,'RUNNING')").bind(&step).bind(&c.id).bind(&agent).execute(f.db.pool()).await.unwrap();
+    (c, step)
+}
+#[tokio::test]
+async fn broker_developer_scoped_files_exact_hash_and_revocation() {
+    use atm_infrastructure::broker::{BrokerError, WriteExpectation};
+    let f = Fixture::new().await;
+    let (c, step) = broker_fixture(&f, 0, DEVELOPER_POLICY, "src").await;
+    let rid = &f.repos[0];
+    let b =
+        f.db.open_tool_broker(&c.id, &c.claim_token, &step)
+            .await
+            .unwrap();
+    assert!(f.db.open_tool_broker(&c.id, "wrong", &step).await.is_err());
+    let listing = b.list(rid, ".").await.unwrap();
+    assert_eq!(
+        listing.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        vec!["src"]
+    );
+    let read = b.read(rid, "src/file").await.unwrap();
+    assert_eq!(read.bytes, b"original");
+    assert!(matches!(
+        b.read(rid, "src2/secret").await,
+        Err(BrokerError::ScopeDenied)
+    ));
+    for invalid in [
+        "../file",
+        "/etc/passwd",
+        "src/../src2/secret",
+        "src/／file",
+        "src/.git/config",
+        "src/．git/config",
+        "SRC/file",
+    ] {
+        assert!(b.read(rid, invalid).await.is_err(), "{invalid}");
+    }
+    assert!(b.read(&f.repos[1], "src/file").await.is_err());
+    assert!(matches!(
+        b.write(rid, "src/file", b"wrong".to_vec(), WriteExpectation::Absent)
+            .await,
+        Err(BrokerError::Conflict)
+    ));
+    assert!(matches!(
+        b.write(
+            rid,
+            "src/file",
+            b"wrong".to_vec(),
+            WriteExpectation::Sha256("0".repeat(64))
+        )
+        .await,
+        Err(BrokerError::Conflict)
+    ));
+    let changed = b
+        .write(
+            rid,
+            "src/file",
+            b"updated".to_vec(),
+            WriteExpectation::Sha256(read.sha256),
+        )
+        .await
+        .unwrap();
+    assert_eq!(b.read(rid, "src/file").await.unwrap().bytes, b"updated");
+    assert!(b.delete(rid, "src/file", &"0".repeat(64)).await.is_err());
+    b.delete(rid, "src/file", &changed).await.unwrap();
+    b.mkdir(rid, "src/newdir").await.unwrap();
+    b.write(
+        rid,
+        "src/newdir/new",
+        b"new".to_vec(),
+        WriteExpectation::Absent,
+    )
+    .await
+    .unwrap();
+    assert!(
+        b.write(
+            rid,
+            "src2/secret",
+            b"evil".to_vec(),
+            WriteExpectation::Sha256("0".repeat(64))
+        )
+        .await
+        .is_err()
+    );
+    let w = &c.repositories[0].workspace_path;
+    assert_eq!(
+        std::fs::read(w.join("src2/secret")).unwrap(),
+        b"out-of-scope"
+    );
+    std::os::unix::fs::symlink(w.join("src2/secret"), w.join("src/link")).unwrap();
+    std::fs::hard_link(w.join("src2/secret"), w.join("src/hard")).unwrap();
+    assert!(b.read(rid, "src/link").await.is_err());
+    assert!(b.read(rid, "src/hard").await.is_err());
+    assert!(
+        b.write(rid, "src/link", b"evil".to_vec(), WriteExpectation::Absent)
+            .await
+            .is_err()
+    );
+    assert!(
+        b.delete(
+            rid,
+            "src/hard",
+            &atm_application::definitions::text_hash(b"out-of-scope")
+        )
+        .await
+        .is_err()
+    );
+    std::fs::rename(w.join("src/newdir"), w.join("src/old")).unwrap();
+    std::os::unix::fs::symlink(w.join("src2"), w.join("src/newdir")).unwrap();
+    assert!(b.read(rid, "src/newdir/secret").await.is_err());
+    // Concurrent compare-and-swap under the manager gate: one update, one conflict.
+    let hash = b.read(rid, "src/old/new").await.unwrap().sha256;
+    let (a, b_result) = tokio::join!(
+        b.write(
+            rid,
+            "src/old/new",
+            b"one".to_vec(),
+            WriteExpectation::Sha256(hash.clone())
+        ),
+        b.write(
+            rid,
+            "src/old/new",
+            b"two".to_vec(),
+            WriteExpectation::Sha256(hash)
+        )
+    );
+    assert_eq!([a, b_result].iter().filter(|r| r.is_ok()).count(), 1);
+    b.write(rid, "src/Case", b"case".to_vec(), WriteExpectation::Absent)
+        .await
+        .unwrap();
+    assert!(
+        b.write(
+            rid,
+            "src/case",
+            b"collision".to_vec(),
+            WriteExpectation::Absent
+        )
+        .await
+        .is_err()
+    );
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(w.join("src/Case"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let original = b.read(rid, "src/Case").await.unwrap();
+    assert!(original.executable);
+    b.write(
+        rid,
+        "src/Case",
+        b"replacement".to_vec(),
+        WriteExpectation::Sha256(original.sha256),
+    )
+    .await
+    .unwrap();
+    assert!(b.read(rid, "src/Case").await.unwrap().executable);
+    assert!(matches!(
+        b.write(
+            rid,
+            "src/large",
+            vec![0; 1024 * 1024 + 1],
+            WriteExpectation::Absent
+        )
+        .await,
+        Err(BrokerError::LimitExceeded)
+    ));
+    assert!(!w.join("src/large").exists());
+    sqlx::query("UPDATE executions SET broker_mutations=100000 WHERE id=?")
+        .bind(&c.id)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        b.write(rid, "src/limited", b"no".to_vec(), WriteExpectation::Absent)
+            .await,
+        Err(BrokerError::LimitExceeded)
+    ));
+    assert!(!w.join("src/limited").exists());
+
+    assert_eq!(
+        std::fs::read(w.join("src2/secret")).unwrap(),
+        b"out-of-scope"
+    );
+    let _guard = f.db.exclusive_tool_gate().await;
+    sqlx::query("UPDATE step_runs SET status='CANCELLED' WHERE id=?")
+        .bind(&step)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    drop(_guard);
+    assert!(b.read(rid, "src/old/new").await.is_err());
+    assert!(
+        sqlx::query("UPDATE step_runs SET status='RUNNING' WHERE id=?")
+            .bind(&step)
+            .execute(f.db.pool())
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE step_runs SET attempt=2 WHERE id=?")
+            .bind(&step)
+            .execute(f.db.pool())
+            .await
+            .is_err()
+    );
+}
+#[tokio::test]
+async fn broker_read_only_policies_and_workspace_root_fence() {
+    use atm_application::definitions::{REVIEWER_POLICY, TESTER_POLICY};
+    let f = Fixture::new().await;
+    let (c, step) = broker_fixture(&f, 0, REVIEWER_POLICY, ".").await;
+    let b =
+        f.db.open_tool_broker(&c.id, &c.claim_token, &step)
+            .await
+            .unwrap();
+    let r = b.read(&f.repos[0], "src/file").await.unwrap();
+    assert!(
+        b.write(
+            &f.repos[0],
+            "src/file",
+            b"bad".to_vec(),
+            atm_infrastructure::broker::WriteExpectation::Sha256(r.sha256.clone())
+        )
+        .await
+        .is_err()
+    );
+    assert!(b.delete(&f.repos[0], "src/file", &r.sha256).await.is_err());
+    assert!(b.read(&f.repos[0], ".git").await.is_err());
+    let entries = b.list(&f.repos[0], ".").await.unwrap();
+    assert!(!entries.iter().any(|e| e.name == ".git"));
+
+    let (c2, s2) = broker_fixture(&f, 1, TESTER_POLICY, ".").await;
+    let b2 =
+        f.db.open_tool_broker(&c2.id, &c2.claim_token, &s2)
+            .await
+            .unwrap();
+    assert_eq!(
+        b2.read(&f.repos[1], "src/file").await.unwrap().bytes,
+        b"original"
+    );
+    assert!(b2.mkdir(&f.repos[1], "new").await.is_err());
+    let w = &c2.repositories[0].workspace_path;
+    std::fs::rename(w, w.with_extension("moved")).unwrap();
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(w).unwrap();
+    std::fs::write(w.join("sentinel"), b"replacement").unwrap();
+    assert!(b2.read(&f.repos[1], "sentinel").await.is_err());
+    assert!(
+        f.db.open_tool_broker(&c2.id, &c2.claim_token, &step)
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(w.join("sentinel")).unwrap(), b"replacement");
+}
+
+async fn check_fixture(
+    f: &Fixture,
+    script: &str,
+    timeout: i64,
+) -> (atm_infrastructure::scheduler::Claim, String, String, String) {
+    use atm_application::{
+        catalog::{CheckInput, PatchRepository},
+        definitions::{OnFail, RetryPolicy, StepKind, WorkflowSpec, WorkflowStep},
+    };
+    for i in [0, 1] {
+        let root = f.temp.path().join(format!("repo{i}"));
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::create_dir(root.join("src2")).unwrap();
+        std::fs::write(root.join("src/ok"), b"visible").unwrap();
+        std::fs::write(root.join("src2/secret"), b"not approved").unwrap();
+        git(&root, &["add", "."]);
+        commit(&root, "check fixture");
+    }
+    let orig = f.db.get_repository(&f.repos[0]).await.unwrap().item;
+    let repo =
+        f.db.patch_repository(
+            &orig.id,
+            PatchRepository {
+                name: orig.name,
+                path: orig.canonical_path,
+                default_branch: orig.default_branch,
+                revision: orig.revision,
+                checks: vec![
+                    CheckInput {
+                        id: None,
+                        argv: vec!["sh".into(), "-c".into(), script.into()],
+                        cwd_relative: "src".into(),
+                        timeout_seconds: timeout,
+                        expected_exit_code: 0,
+                        required: true,
+                    },
+                    CheckInput {
+                        id: None,
+                        argv: vec!["true".into()],
+                        cwd_relative: "src".into(),
+                        timeout_seconds: 10,
+                        expected_exit_code: 0,
+                        required: false,
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    let check = repo.checks[0].id.clone();
+    let other = repo.checks[1].id.clone();
+    let workflow =
+        f.db.create_workflow(
+            WorkflowSpec {
+                name: "Approved check".into(),
+                steps: vec![
+                    WorkflowStep {
+                        id: "check".into(),
+                        name: "Check".into(),
+                        kind: StepKind::Check,
+                        agent_version_id: None,
+                        check_ids: vec![check.clone()],
+                        depends_on: vec![],
+                        required: true,
+                        timeout_seconds: timeout,
+                        on_fail: OnFail::Fail,
+                    },
+                    WorkflowStep {
+                        id: "verify".into(),
+                        name: "Verify".into(),
+                        kind: StepKind::VerifyGoal,
+                        agent_version_id: None,
+                        check_ids: vec![],
+                        depends_on: vec!["check".into()],
+                        required: true,
+                        timeout_seconds: 60,
+                        on_fail: OnFail::Fail,
+                    },
+                ],
+                retry_policy: RetryPolicy {
+                    max_transient_retries: 0,
+                    max_fix_rounds: 0,
+                },
+                manual_acceptance: true,
+                repair_agent_version_id: None,
+            },
+            "check-workflow",
+        )
+        .await
+        .unwrap();
+    let t =
+        f.db.create_task(
+            TaskCreate {
+                title: "check".into(),
+                instructions: "Verify approved files".into(),
+                project_id: f.project.clone(),
+                repository_ids: vec![f.repos[0].clone(), f.repos[1].clone()],
+                execution: ExecutionSelection::Workflow {
+                    workflow_version_id: workflow.latest_version.id,
+                },
+                priority: Priority::High,
+                start_mode: StartMode::Auto,
+            },
+            "check-task",
+        )
+        .await
+        .unwrap();
+    let j =
+        f.db.start_goal_job(&t.id, 1, None, None, "check-job", true)
+            .await
+            .unwrap();
+    for _ in 0..250 {
+        let j = f.db.get_goal_job(&j.id).await.unwrap();
+        if j.status == "SUCCEEDED" {
+            break;
+        }
+        assert!(matches!(j.status.as_str(), "QUEUED" | "RUNNING"), "{j:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let mut goal = f.db.get_goal_version(&t.id, 1).await.unwrap().envelope.goal;
+    goal.constraints = vec![];
+    for scope in &mut goal.scope {
+        scope.allowed_prefixes = vec!["src".into()]
+    }
+    f.db.edit_goal(
+        &t.id,
+        EditGoal {
+            revision: 3,
+            base_version: 1,
+            goal,
+        },
+        "check-edit",
+    )
+    .await
+    .unwrap();
+    let v = f.db.get_goal_version(&t.id, 2).await.unwrap();
+    f.db.approve_goal(
+        &t.id,
+        ApproveGoal {
+            revision: 4,
+            version: 2,
+            hash: v.hash,
+        },
+        "check-approve",
+    )
+    .await
+    .unwrap();
+    let c =
+        f.db.claim_next(Utc::now() + Duration::seconds(1))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        f.db.provision_claim(&c.id, &c.claim_token).await.unwrap(),
+        atm_infrastructure::workspace::ProvisionOutcome::Ready
+    );
+    sqlx::query("UPDATE executions SET status='RUNNING' WHERE id=?")
+        .bind(&c.id)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    let step = atm_domain::Id::new().to_string();
+    sqlx::query("INSERT INTO step_runs(id,execution_id,step_id,attempt,kind,status) VALUES(?,?,'check',1,'check','RUNNING')").bind(&step).bind(&c.id).execute(f.db.pool()).await.unwrap();
+    (c, step, check, other)
+}
+#[tokio::test]
+async fn check_snapshot_only_approved_scope_and_exact_command_and_restart() {
+    let f = Fixture::new().await;
+    let (c, step, check, other) = check_fixture(&f, "test -f ok", 10).await;
+    assert!(
+        f.db.prepare_approved_check(&c.id, &c.claim_token, &step, &other)
+            .await
+            .is_err()
+    );
+    assert!(
+        f.db.prepare_approved_check(&c.id, "wrong", &step, &check)
+            .await
+            .is_err()
+    );
+    let p =
+        f.db.prepare_approved_check(&c.id, &c.claim_token, &step, &check)
+            .await
+            .unwrap();
+    assert_eq!(p.spec.argv, vec!["sh", "-c", "test -f ok"]);
+    assert_eq!(p.spec.cwd_relative, "src");
+    assert_eq!(p.snapshot_digest.len(), 64);
+    for rid in &f.repos[..2] {
+        let root = p.snapshot_path.join(rid);
+        assert_eq!(std::fs::read(root.join("src/ok")).unwrap(), b"visible");
+        assert!(!root.join("src2").exists());
+        assert!(!root.join(".git").exists());
+    }
+    f.db.verify_prepared_check(&p).await.unwrap();
+    std::fs::write(
+        c.repositories[0].workspace_path.join("src/ok"),
+        b"candidate changed later",
+    )
+    .unwrap();
+    f.db.verify_prepared_check(&p).await.unwrap(); // frozen snapshot unaffected; final verifier compares candidate digest
+    assert!(
+        f.db.prepare_approved_check(&c.id, &c.claim_token, &step, &check)
+            .await
+            .is_err()
+    );
+    std::fs::write(p.snapshot_path.join(&f.repos[0]).join("src/ok"), b"bad").unwrap();
+    assert!(f.db.verify_prepared_check(&p).await.is_err());
+    f.db.close().await;
+    let db = Database::open(f.dir.path()).await.unwrap();
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM sandbox_jobs WHERE status='INTERRUPTED' AND stopped_confirmed=0"
+        )
+        .await,
+        1
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM repo_locks").await, 2);
+}
+
+#[tokio::test]
+async fn docker_missing_or_prestart_cancel_never_runs_host_command() {
+    let f = Fixture::new().await;
+    let (c, step, check, _) = check_fixture(&f, "echo forbidden > ok", 10).await;
+    let p =
+        f.db.prepare_approved_check(&c.id, &c.claim_token, &step, &check)
+            .await
+            .unwrap();
+    let id = p.id.clone();
+    let docker_exists = Command::new("docker")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !cfg!(target_os = "linux") || !docker_exists {
+        let r = f.db.run_prepared_check(p).await.unwrap();
+        assert_eq!(r.error_code.as_deref(), Some("SANDBOX_UNAVAILABLE"));
+        assert!(!r.passed && r.stopped_confirmed && r.exit_code.is_none());
+    } else {
+        // Ordinary native tests do not execute containers. Prove cancellation before any create.
+        assert!(
+            f.db.request_cancel_sandbox_job(&c.id, &c.claim_token, &p.id)
+                .await
+                .unwrap()
+        );
+        assert!(f.db.run_prepared_check(p).await.is_err());
+    }
+    let container: Option<String> =
+        sqlx::query_scalar("SELECT container_id FROM sandbox_jobs WHERE id=?")
+            .bind(id)
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+    assert!(container.is_none());
+    for repo in &c.repositories {
+        assert_eq!(
+            std::fs::read(repo.workspace_path.join("src/ok")).unwrap(),
+            b"visible"
+        );
+    }
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+}
+
+#[tokio::test]
+async fn docker_production_approved_check_boundary() {
+    if std::env::var_os("ATM_TEST_DOCKER").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    assert_eq!(
+        std::env::consts::OS,
+        "linux",
+        "actual Docker verification is Linux only"
+    );
+    let f = Fixture::new().await;
+    let script = r#"set -eu
+test "$(id -u)" != 0
+test "$(cat ok)" = visible
+test ! -e ../src2
+test ! -e ../.git
+test ! -e /var/run/docker.sock
+test "$(ls /sys/class/net)" = lo
+if wget -q -T 2 -O - http://192.0.2.1/; then exit 23; fi
+test "$(grep '^CapEff:' /proc/self/status | awk '{print $2}')" = 0000000000000000
+test "$(grep '^NoNewPrivs:' /proc/self/status | awk '{print $2}')" = 1
+if (echo changed > ok) 2>/dev/null; then exit 21; fi
+if (echo changed > /etc/atm-test) 2>/dev/null; then exit 22; fi
+echo CHECK_OK"#;
+    let (c, step, check, _) = check_fixture(&f, script, 20).await;
+    let p =
+        f.db.prepare_approved_check(&c.id, &c.claim_token, &step, &check)
+            .await
+            .unwrap();
+    let dir = p.snapshot_path.parent().unwrap().to_owned();
+    let id = p.id.clone();
+    let r = f.db.run_prepared_check(p).await.unwrap();
+    assert!(r.passed && r.stopped_confirmed, "{r:?}");
+    assert_eq!(r.exit_code, Some(0));
+    let output = std::fs::read(dir.join("stdout.bin")).unwrap();
+    assert!(String::from_utf8_lossy(&output).contains("CHECK_OK"));
+    assert_eq!(
+        r.stdout_hash,
+        Some(atm_application::definitions::text_hash(&output))
+    );
+    assert_eq!(
+        r.stderr_hash,
+        Some(atm_application::definitions::text_hash(
+            &std::fs::read(dir.join("stderr.bin")).unwrap()
+        ))
+    );
+    let container: String = sqlx::query_scalar("SELECT container_id FROM sandbox_jobs WHERE id=?")
+        .bind(id)
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    assert!(
+        !Command::new("docker")
+            .args([
+                "--host=unix:///var/run/docker.sock",
+                "container",
+                "inspect",
+                &container
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    for repo in &c.repositories {
+        assert_eq!(
+            std::fs::read(repo.workspace_path.join("src/ok")).unwrap(),
+            b"visible"
+        )
+    }
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+}
+#[tokio::test]
+async fn docker_production_timeout_and_cancel_stop_owned_descendants() {
+    if std::env::var_os("ATM_TEST_DOCKER").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    for cancel in [false, true] {
+        let f = Fixture::new().await;
+        let (c, step, check, _) = check_fixture(
+            &f,
+            "sleep 600 & echo DESCENDANT_READY; wait",
+            if cancel { 30 } else { 5 },
+        )
+        .await;
+        let p =
+            f.db.prepare_approved_check(&c.id, &c.claim_token, &step, &check)
+                .await
+                .unwrap();
+        let job_dir = p.snapshot_path.parent().unwrap().to_owned();
+        let id = p.id.clone();
+        let db = f.db.clone();
+        let worker = tokio::spawn(async move { db.run_prepared_check(p).await });
+        if cancel {
+            let mut running = false;
+            for _ in 0..150 {
+                let row: (String, Option<String>) =
+                    sqlx::query_as("SELECT status,container_id FROM sandbox_jobs WHERE id=?")
+                        .bind(&id)
+                        .fetch_one(f.db.pool())
+                        .await
+                        .unwrap();
+                assert!(
+                    matches!(
+                        row.0.as_str(),
+                        "SNAPSHOT_READY" | "CREATING" | "CREATED" | "RUNNING"
+                    ),
+                    "{row:?}"
+                );
+                if row.0 == "RUNNING"
+                    && let Some(cid) = row.1
+                {
+                    let output = Command::new("docker")
+                        .args([
+                            "--host=unix:///var/run/docker.sock",
+                            "container",
+                            "inspect",
+                            "--format",
+                            "{{.State.Running}}",
+                            &cid,
+                        ])
+                        .output()
+                        .unwrap();
+                    if output.status.success()
+                        && String::from_utf8_lossy(&output.stdout).trim() == "true"
+                    {
+                        running = true;
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert!(running, "container never entered running state");
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            assert!(
+                f.db.request_cancel_sandbox_job(&c.id, &c.claim_token, &id)
+                    .await
+                    .unwrap()
+            );
+        }
+        let r = tokio::time::timeout(std::time::Duration::from_secs(90), worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!r.passed && r.stopped_confirmed, "{r:?}");
+        assert_eq!(
+            r.error_code.as_deref(),
+            Some(if cancel { "CANCELLED" } else { "CHECK_TIMEOUT" })
+        );
+        let row: (String, i64) =
+            sqlx::query_as("SELECT container_id,stopped_confirmed FROM sandbox_jobs WHERE id=?")
+                .bind(&id)
+                .fetch_one(f.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(row.1, 1);
+        let log = std::fs::read(job_dir.join("stdout.bin")).unwrap();
+        assert!(
+            String::from_utf8_lossy(&log).contains("DESCENDANT_READY"),
+            "actual descendant never started: {r:?}"
+        );
+
+        assert!(
+            !Command::new("docker")
+                .args([
+                    "--host=unix:///var/run/docker.sock",
+                    "container",
+                    "inspect",
+                    &row.0
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+    }
+}
+
+#[tokio::test]
+async fn docker_prestart_cancel_and_mutable_command_denied() {
+    let f = Fixture::new().await;
+    let (c, step, check, _) = check_fixture(&f, "true", 10).await;
+    let mut p =
+        f.db.prepare_approved_check(&c.id, &c.claim_token, &step, &check)
+            .await
+            .unwrap();
+    let id = p.id.clone();
+    p.spec.argv = vec!["sh".into(), "-c".into(), "echo BAD > ok".into()];
+    assert!(f.db.run_prepared_check(p).await.is_err());
+    assert_eq!(count(&f.db,"SELECT count(*) FROM sandbox_jobs WHERE status='SNAPSHOT_READY' AND container_id IS NULL").await,1);
+    assert!(
+        f.db.request_cancel_sandbox_job(&c.id, &c.claim_token, &id)
+            .await
+            .unwrap()
+    );
+    let row: (String, i64, Option<String>) =
+        sqlx::query_as("SELECT status,stopped_confirmed,container_id FROM sandbox_jobs WHERE id=?")
+            .bind(id)
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(row, ("FAILED".into(), 1, None));
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+}
+
+#[tokio::test]
+async fn docker_production_nonzero_exit_is_not_pass() {
+    if std::env::var_os("ATM_TEST_DOCKER").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    let f = Fixture::new().await;
+    let (c, step, check, _) = check_fixture(&f, "echo FAILURE_FIXTURE >&2; exit 7", 10).await;
+    let p =
+        f.db.prepare_approved_check(&c.id, &c.claim_token, &step, &check)
+            .await
+            .unwrap();
+    let dir = p.snapshot_path.parent().unwrap().to_owned();
+    let r = f.db.run_prepared_check(p).await.unwrap();
+    assert!(!r.passed && r.stopped_confirmed, "{r:?}");
+    assert_eq!(r.status, "FINISHED");
+    assert_eq!(r.exit_code, Some(7));
+    assert!(
+        String::from_utf8_lossy(&std::fs::read(dir.join("stderr.bin")).unwrap())
+            .contains("FAILURE_FIXTURE")
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+}

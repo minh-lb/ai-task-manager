@@ -157,7 +157,19 @@ pub(crate) async fn task_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Resul
         }
         _ => vec![],
     };
-    let mut blocked_reason = None;
+    let mut blocked_reason = if status == TaskStatus::Blocked {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT blocked_reason FROM queue_entries WHERE task_id=?",
+        )
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .flatten()
+    } else if status == TaskStatus::Interrupted {
+        Some("RECONCILIATION_REQUIRED".into())
+    } else {
+        None
+    };
     if status == TaskStatus::Queued {
         let enabled: Option<i64> =
             sqlx::query_scalar("SELECT enabled FROM queue_entries WHERE task_id=?")
@@ -169,6 +181,14 @@ pub(crate) async fn task_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Resul
         } else {
             blocked_reason = Some("RUNTIME_UNAVAILABLE".into())
         }
+    }
+    if status == TaskStatus::Blocked
+        && matches!(
+            blocked_reason.as_deref(),
+            Some("MATERIAL_CHANGED" | "GOAL_STALE" | "SCOPE_DENIED" | "UNSAFE_WORKSPACE_PATH")
+        )
+    {
+        allowed_commands.retain(|c| *c != "retry");
     }
     let allowed_commands = allowed_commands.into_iter().map(str::to_owned).collect();
     Ok(Task {

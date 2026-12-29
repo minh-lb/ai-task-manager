@@ -50,6 +50,7 @@ dependencies = [
  "chrono",
  "fs2",
  "libc",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

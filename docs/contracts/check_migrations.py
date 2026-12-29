@@ -36,9 +36,10 @@ def table_body(sql):
         clause.append(t)
     assert depth == 0, "invalid table definition"
     clauses.append(tuple(clause))
-    return sorted(clauses)
+    return (sorted(clauses), tuple(ts[last+1:]))
 
 assert normalize("CHECK(x='a, b--c')") != normalize("CHECK(x='a,b--c')")
+assert table_body("CREATE TABLE t(a INTEGER PRIMARY KEY) WITHOUT ROWID") != table_body("CREATE TABLE t(a INTEGER PRIMARY KEY)")
 assert table_body("CREATE TABLE t(a TEXT CHECK(a IN ('a,b','c')), b INTEGER)") == table_body("CREATE TABLE t(b INTEGER, a TEXT CHECK(a IN ('a,b','c')))")
 
 def definitions(db):
