@@ -86,6 +86,7 @@ impl ToolRequest {
 }
 enum Authority {
     Execution(Box<ToolBroker>),
+    Goal(Box<crate::readonly_git::GoalReadBroker>),
     #[cfg(test)]
     Fixture,
 }
@@ -109,6 +110,12 @@ fn error(e: BrokerError) -> Value {
     })
 }
 impl Authority {
+    fn cleanup(self) -> Result<()> {
+        match self {
+            Self::Goal(b) => b.cleanup().map_err(|_| BridgeError::Uncertain),
+            _ => Ok(()),
+        }
+    }
     async fn execute(&self, request: &ToolRequest) -> Value {
         let result = match self {
             Self::Execution(b) => match request {
@@ -158,6 +165,22 @@ impl Authority {
                     b.delete(repo, path, expected).await.map(|_| json!({}))
                 }
                 ToolRequest::Mkdir { repo, path } => b.mkdir(repo, path).await.map(|_| json!({})),
+            },
+            Self::Goal(b) => match request {
+                ToolRequest::Read { repo, path } => match b.read(repo, path).await {
+                    Ok(file) => match String::from_utf8(file.bytes) {
+                        Ok(text) => Ok(
+                            json!({"text":text,"sha256":file.sha256,"executable":file.executable}),
+                        ),
+                        Err(_) => return denied("NON_TEXT_FILE"),
+                    },
+                    Err(e) => Err(e),
+                },
+                ToolRequest::List { repo, path } => b
+                    .list(repo, path)
+                    .await
+                    .map(|entries| json!({"entries":entries})),
+                _ => Err(BrokerError::ScopeDenied),
             },
             #[cfg(test)]
             Self::Fixture => match request {
@@ -298,7 +321,7 @@ impl BridgeGrant {
 pub struct Bridge {
     pub(crate) grant: BridgeGrant,
     stop: watch::Sender<bool>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<Result<()>>>,
 }
 impl Bridge {
     /// Exact authorized execution step and exact manager-created session ID.
@@ -314,6 +337,22 @@ impl Bridge {
             Authority::Execution(Box::new(broker)),
             write,
             session_id,
+            Some(provider),
+            lifetime,
+        )
+    }
+    /// Goal generation/revision only. Authority is opened from a running
+    /// persisted job, never arbitrary repository paths or a model selection.
+    pub fn for_goal(
+        broker: crate::readonly_git::GoalReadBroker,
+        lifetime: Duration,
+    ) -> Result<Self> {
+        let session_id = broker.job_id().to_owned();
+        let provider = broker.provider().clone();
+        Self::start_bound(
+            Authority::Goal(Box::new(broker)),
+            false,
+            &session_id,
             Some(provider),
             lifetime,
         )
@@ -350,7 +389,7 @@ impl Bridge {
         let worker_token = token.clone();
         let worker_rx = rx.clone();
         let worker = tokio::spawn(async move {
-            serve(
+            let result = serve(
                 root,
                 listener,
                 authority,
@@ -361,6 +400,7 @@ impl Bridge {
             )
             .await;
             worker_stop.send_replace(true);
+            result
         });
         Ok(Self {
             grant: BridgeGrant {
@@ -421,7 +461,7 @@ impl Bridge {
             .take()
             .ok_or(BridgeError::Uncertain)?
             .await
-            .map_err(|_| BridgeError::Uncertain)
+            .map_err(|_| BridgeError::Uncertain)?
     }
 }
 impl Drop for Bridge {
@@ -491,18 +531,19 @@ async fn serve(
     token: Zeroizing<String>,
     expiry: Instant,
     mut stop: watch::Receiver<bool>,
-) {
+) -> Result<()> {
     for _ in 0..MAX_CALLS {
         if *stop.borrow() || Instant::now() >= expiry {
-            return;
+            break;
         }
         let stream = tokio::select! {
-            result=listener.accept()=>match result{Ok((stream,_))=>stream,Err(_)=>return},
-            _=stop.changed()=>return,
-            _=tokio::time::sleep_until(expiry)=>return,
+            result=listener.accept()=>match result{Ok((stream,_))=>stream,Err(_)=>break},
+            _=stop.changed()=>break,
+            _=tokio::time::sleep_until(expiry)=>break,
         };
         handle(stream, &authority, write, &token, expiry, &mut stop).await;
     }
+    authority.cleanup()
 }
 #[cfg(test)]
 mod tests {

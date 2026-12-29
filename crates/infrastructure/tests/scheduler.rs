@@ -1730,3 +1730,98 @@ async fn bridge_production_exact_broker_policy_and_revocation() {
     bridge.verify_readable(&f.repos[1]).await.unwrap();
     bridge.revoke().await.unwrap();
 }
+
+async fn running_goal_read_fixture(f: &Fixture) -> (String, String) {
+    let source = f.temp.path().join("repo0");
+    std::fs::write(source.join("committed.txt"), "committed context").unwrap();
+    git(&source, &["add", "committed.txt"]);
+    commit(&source, "goal context");
+    let t =
+        f.db.create_task(
+            TaskCreate {
+                title: "Goal read-only fixture".into(),
+                instructions: "Inspect committed context".into(),
+                project_id: f.project.clone(),
+                repository_ids: vec![f.repos[0].clone()],
+                execution: ExecutionSelection::SingleAgent {
+                    agent_version_id: f.agent.clone(),
+                },
+                priority: Priority::Normal,
+                start_mode: StartMode::Manual,
+            },
+            "goal-read-fixture",
+        )
+        .await
+        .unwrap();
+    let (_, material) = f.db.resolve_goal_material(&t.id).await.unwrap();
+    let id = atm_domain::Id::new().to_string();
+    // This is trusted synthetic test setup, not an API or provider runtime.
+    // Production starts a durable job via the proposal coordinator.
+    let mut tx = f.db.begin().await.unwrap();
+    let now = Utc::now().to_rfc3339();
+    sqlx::query("INSERT INTO jobs(id,task_id,kind,status,request_json,created_at,updated_at) VALUES(?,?,'goal_generate','RUNNING',?,?,?)")
+        .bind(&id).bind(&t.id).bind(serde_json::json!({"revision":t.revision+1,"baseGoalId":null,"material":material,"feedback":null}).to_string()).bind(&now).bind(&now).execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE tasks SET status='GENERATING_GOAL',revision=revision+1 WHERE id=?")
+        .bind(&t.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    (t.id, id)
+}
+#[tokio::test]
+async fn goal_read_broker_fences_durable_job_and_selected_commit() {
+    use atm_infrastructure::readonly_git::GoalReadBroker;
+    let f = Fixture::new().await;
+    let (_task, jid) = running_goal_read_fixture(&f).await;
+    assert!(
+        GoalReadBroker::open(&f.db, &atm_domain::Id::new().to_string())
+            .await
+            .is_err()
+    );
+    let broker = GoalReadBroker::open(&f.db, &jid).await.unwrap();
+    let source = f.temp.path().join("repo0");
+    std::fs::write(source.join("committed.txt"), "dirty later").unwrap();
+    assert_eq!(
+        broker
+            .read(&f.repos[0], "committed.txt")
+            .await
+            .unwrap()
+            .bytes,
+        b"committed context"
+    );
+    assert!(broker.read(&f.repos[1], "committed.txt").await.is_err());
+    assert!(broker.read(&f.repos[0], ".git/config").await.is_err());
+    assert!(GoalReadBroker::open(&f.db, &jid).await.is_err()); // one-use snapshot
+    sqlx::query("UPDATE jobs SET status='CANCELLED' WHERE id=?")
+        .bind(&jid)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    assert!(broker.read(&f.repos[0], "committed.txt").await.is_err());
+    assert!(broker.list(&f.repos[0], ".").await.is_err());
+    drop(broker);
+    assert!(!f.dir.path().join("read-snapshots").join(&jid).exists());
+}
+#[tokio::test]
+async fn goal_bridge_production_requires_live_readonly_job() {
+    if std::env::var_os("ATM_TEST_PI_SOCKET").is_none() {
+        return;
+    }
+    use atm_infrastructure::{pi_bridge::Bridge, readonly_git::GoalReadBroker};
+    let f = Fixture::new().await;
+    let (_task, jid) = running_goal_read_fixture(&f).await;
+    let broker = GoalReadBroker::open(&f.db, &jid).await.unwrap();
+    let bridge = Bridge::for_goal(broker, std::time::Duration::from_secs(30)).unwrap();
+    assert_eq!(bridge.tool_names(), "atm_read,atm_list");
+    bridge.verify_readable(&f.repos[0]).await.unwrap();
+    assert!(bridge.verify_readable(&f.repos[1]).await.is_err());
+    sqlx::query("UPDATE jobs SET status='CANCELLED' WHERE id=?")
+        .bind(&jid)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    assert!(bridge.verify_readable(&f.repos[0]).await.is_err());
+    bridge.revoke().await.unwrap();
+    assert!(!f.dir.path().join("read-snapshots").join(&jid).exists());
+}

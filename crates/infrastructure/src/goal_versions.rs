@@ -17,7 +17,7 @@ use sqlx::{Row, Sqlite, Transaction};
 type Result<T> = std::result::Result<T, CatalogError>;
 
 #[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Proposal {
     revision: i64,
     base_goal_id: Option<String>,
@@ -192,6 +192,27 @@ impl Database {
             next_cursor,
             event_cursor,
         })
+    }
+    /// Internal read-only broker fence: the durable running proposal and exact
+    /// material, task revision, base Goal and configuration must still match.
+    pub(crate) async fn goal_read_context(&self, jid: &str) -> Result<(MaterialContext, String)> {
+        let mut tx = self.pool().begin().await?;
+        let row=sqlx::query("SELECT task_id,request_json FROM jobs WHERE id=? AND kind IN ('goal_generate','goal_revise') AND status='RUNNING'")
+            .bind(jid).fetch_optional(&mut *tx).await?.ok_or(CatalogError::InUse)?;
+        let task_id: String = row.try_get("task_id")?;
+        let req: Proposal = serde_json::from_str(&row.try_get::<String, _>("request_json")?)?;
+        let task = task_tx(&mut tx, &task_id).await?;
+        if req.material.task_id != task_id
+            || task.status != TaskStatus::GeneratingGoal
+            || task.revision != req.revision
+            || task.current_goal.as_ref().map(|g| &g.id) != req.base_goal_id.as_ref()
+        {
+            return Err(CatalogError::Revision);
+        }
+        require_material(&mut tx, &task, &req.material).await?;
+        let hash = canonical_hash(&req)?;
+        tx.commit().await?;
+        Ok((req.material, hash))
     }
     pub async fn get_goal_job(&self, id: &str) -> Result<GoalJob> {
         let mut tx = self.pool().begin().await?;

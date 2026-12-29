@@ -1,11 +1,14 @@
 //! Trusted raw Git snapshot plumbing. Never execute source hooks, checkout filters or network helpers.
 //! Private worktree/common-dir remain manager-owned; no untrusted writer exists in this phase.
 use crate::{git, scheduler::ClaimedRepository};
-use atm_application::{catalog::valid_relative, goals::portable_alias};
+use atm_application::{
+    catalog::valid_relative,
+    goals::{MaterialRepository, portable_alias},
+};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
-    io,
+    io::{self, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
@@ -283,8 +286,34 @@ fn source_metadata(source: &Path) -> Result<()> {
     }
     Ok(())
 }
-async fn identity(repo: &ClaimedRepository) -> Result<()> {
-    let source = Path::new(&repo.canonical_path);
+struct PinnedSource<'a> {
+    repository_id: &'a str,
+    canonical_path: &'a str,
+    common_dir_key: &'a str,
+    base_commit: &'a str,
+}
+impl<'a> From<&'a ClaimedRepository> for PinnedSource<'a> {
+    fn from(r: &'a ClaimedRepository) -> Self {
+        Self {
+            repository_id: &r.repository_id,
+            canonical_path: &r.canonical_path,
+            common_dir_key: &r.common_dir_key,
+            base_commit: &r.base_commit,
+        }
+    }
+}
+impl<'a> From<&'a MaterialRepository> for PinnedSource<'a> {
+    fn from(r: &'a MaterialRepository) -> Self {
+        Self {
+            repository_id: &r.repository_id,
+            canonical_path: &r.canonical_path,
+            common_dir_key: &r.common_dir_key,
+            base_commit: &r.base_commit,
+        }
+    }
+}
+async fn identity(repo: &PinnedSource<'_>) -> Result<()> {
+    let source = Path::new(repo.canonical_path);
     let probe = source.to_owned();
     tokio::task::spawn_blocking(move || source_metadata(&probe))
         .await
@@ -307,7 +336,7 @@ async fn identity(repo: &ClaimedRepository) -> Result<()> {
             return Err(Failure::clean("UNSUPPORTED_SOURCE_CONFIG"));
         }
     }
-    let actual = git::inspect_pinned(&repo.canonical_path, &repo.base_commit)
+    let actual = git::inspect_pinned(repo.canonical_path, repo.base_commit)
         .await
         .map_err(|_| Failure::clean("SOURCE_UNAVAILABLE"))?;
     if actual.root != repo.canonical_path
@@ -319,11 +348,38 @@ async fn identity(repo: &ClaimedRepository) -> Result<()> {
     // The branch may advance after claim. Only the approved pinned SHA can be materialized.
     Ok(())
 }
-struct Entry {
-    path: String,
+pub(crate) struct Entry {
+    pub(crate) path: String,
     oid: String,
-    size: u64,
-    mode: u32,
+    pub(crate) size: u64,
+    pub(crate) mode: u32,
+}
+pub(crate) struct CommittedTree {
+    bare: PathBuf,
+    key: String,
+    pub(crate) entries: Vec<Entry>,
+}
+impl CommittedTree {
+    pub(crate) fn check(&self) -> Result<()> {
+        if workspace_key(&self.bare)? != self.key {
+            return Err(Failure::uncertain("READ_SNAPSHOT_REPLACED"));
+        }
+        Ok(())
+    }
+    pub(crate) async fn read(&self, entry: &Entry, limit: u64) -> Result<Vec<u8>> {
+        self.check()?;
+        if entry.size > limit {
+            return Err(Failure::clean("WORKSPACE_LIMIT_EXCEEDED"));
+        }
+        let mut c = git_command(&self.bare)?;
+        c.args(["cat-file", "blob", &entry.oid]);
+        let bytes = capture(c, entry.size).await?;
+        if bytes.len() as u64 != entry.size {
+            return Err(Failure::clean("TREE_BLOB_SIZE_MISMATCH"));
+        }
+        self.check()?;
+        Ok(bytes)
+    }
 }
 fn parse_tree(raw: &[u8], hash_len: usize) -> Result<Vec<Entry>> {
     if !raw.is_empty() && raw.last() != Some(&0) {
@@ -534,32 +590,29 @@ impl Budget {
         Ok(())
     }
 }
-pub(crate) async fn materialize(
+/// Copy and validate an immutable object store without creating a checkout.
+async fn copy_pinned_store(
     root: &OwnedDir,
-    repo: &ClaimedRepository,
+    repo: PinnedSource<'_>,
     budget: &mut Budget,
-) -> Result<()> {
+) -> Result<CommittedTree> {
     root.check()?;
-    let workspace = &repo.workspace_path;
-    if workspace.parent() != Some(root.path())
-        || workspace.file_name().and_then(|p| p.to_str()) != Some(repo.repository_id.as_str())
-    {
-        return Err(Failure::uncertain("UNSAFE_WORKSPACE_PATH"));
-    }
-    identity(repo).await?;
+    identity(&repo).await?;
     let len = repo.base_commit.len();
-    if !matches!(len, 40 | 64) || !oid(&repo.base_commit, len) {
+    if !matches!(len, 40 | 64) || !oid(repo.base_commit, len) {
         return Err(Failure::clean("INVALID_BASE_COMMIT"));
+    }
+    if !crate::broker::valid_id(repo.repository_id) {
+        return Err(Failure::clean("INVALID_REPOSITORY_ID"));
     }
     let bare = root.path().join(format!("{}.git", repo.repository_id));
     let pack = root.path().join(format!("{}.pack", repo.repository_id));
     let rev = root.path().join(format!("{}.rev", repo.repository_id));
-    use std::io::Write;
     let mut input = regular_new(&rev, 0o600)?;
     writeln!(input, "{}", repo.base_commit).map_err(fs_err)?;
     input.sync_all().map_err(fs_err)?;
     drop(input);
-    let mut c = git_command(Path::new(&repo.canonical_path))?;
+    let mut c = git_command(Path::new(repo.canonical_path))?;
     c.args(["pack-objects", "--revs", "--stdout"])
         .stdin(Stdio::from(File::open(&rev).map_err(fs_err)?));
     let mut output = tokio::fs::File::from_std(regular_new(&pack, 0o600)?);
@@ -571,7 +624,7 @@ pub(crate) async fn materialize(
     output.flush().await.map_err(fs_err)?;
     output.sync_all().await.map_err(fs_err)?;
     drop(output);
-    identity(repo).await?;
+    identity(&repo).await?;
     root.check()?;
     let bare_arg = bare
         .to_str()
@@ -611,9 +664,38 @@ pub(crate) async fn materialize(
         return Err(Failure::clean("BASE_COMMIT_MISMATCH"));
     }
     let mut c = git_command(&bare)?;
-    c.args(["ls-tree", "-r", "-z", "-l", &repo.base_commit]);
+    c.args(["ls-tree", "-r", "-z", "-l", repo.base_commit]);
     let tree = parse_tree(&capture(c, MAX_TREE).await?, len)?;
     budget.tree(&tree)?;
+    let key = workspace_key(&bare)?;
+    Ok(CommittedTree {
+        bare,
+        key,
+        entries: tree,
+    })
+}
+pub(crate) async fn copy_readonly_store(
+    root: &OwnedDir,
+    repo: &MaterialRepository,
+    budget: &mut Budget,
+) -> Result<CommittedTree> {
+    copy_pinned_store(root, PinnedSource::from(repo), budget).await
+}
+pub(crate) async fn materialize(
+    root: &OwnedDir,
+    repo: &ClaimedRepository,
+    budget: &mut Budget,
+) -> Result<()> {
+    root.check()?;
+    let workspace = &repo.workspace_path;
+    if workspace.parent() != Some(root.path())
+        || workspace.file_name().and_then(|p| p.to_str()) != Some(repo.repository_id.as_str())
+    {
+        return Err(Failure::uncertain("UNSAFE_WORKSPACE_PATH"));
+    }
+    let copied = copy_pinned_store(root, PinnedSource::from(repo), budget).await?;
+    let bare = copied.bare;
+    let tree = copied.entries;
     // Highest-precedence manager attributes prevent CRLF/ident/encoding/filter transformations
     // in subsequent trusted Git inspection, but never alter repository .gitattributes.
     let info = bare.join("info");
