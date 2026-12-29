@@ -141,6 +141,13 @@ impl PiSession {
     pub fn process_group(&self) -> i32 {
         self.pid
     }
+    pub fn runtime_identity(&self) -> Result<crate::process_identity::RuntimeIdentity, RpcError> {
+        if self.child.id().and_then(|id| i32::try_from(id).ok()) != Some(self.pid) {
+            return Err(RpcError::UnexpectedExit);
+        }
+        crate::process_identity::RuntimeIdentity::capture_owned(self.pid)
+            .map_err(|_| RpcError::Transport)
+    }
 
     async fn send(
         &mut self,

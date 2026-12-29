@@ -1732,6 +1732,9 @@ async fn bridge_production_exact_broker_policy_and_revocation() {
 }
 
 async fn running_goal_read_fixture(f: &Fixture) -> (String, String) {
+    running_goal_read_fixture_kind(f, false).await
+}
+async fn running_goal_read_fixture_kind(f: &Fixture, real: bool) -> (String, String) {
     let source = f.temp.path().join("repo0");
     std::fs::write(source.join("committed.txt"), "committed context").unwrap();
     git(&source, &["add", "committed.txt"]);
@@ -1759,8 +1762,15 @@ async fn running_goal_read_fixture(f: &Fixture) -> (String, String) {
     // Production starts a durable job via the proposal coordinator.
     let mut tx = f.db.begin().await.unwrap();
     let now = Utc::now().to_rfc3339();
-    sqlx::query("INSERT INTO jobs(id,task_id,kind,status,request_json,created_at,updated_at) VALUES(?,?,'goal_generate','RUNNING',?,?,?)")
-        .bind(&id).bind(&t.id).bind(serde_json::json!({"revision":t.revision+1,"baseGoalId":null,"material":material,"feedback":null}).to_string()).bind(&now).bind(&now).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO jobs(id,task_id,kind,status,request_json,created_at,updated_at,runtime_kind) VALUES(?,?,'goal_generate',?,?,?,?,?)")
+        .bind(&id).bind(&t.id).bind(if real{"QUEUED"}else{"RUNNING"}).bind(serde_json::json!({"revision":t.revision+1,"baseGoalId":null,"material":material,"feedback":null}).to_string()).bind(&now).bind(&now).bind(if real{"pi"}else{"fixture"}).execute(&mut *tx).await.unwrap();
+    if real {
+        sqlx::query("UPDATE jobs SET status='RUNNING' WHERE id=?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
     sqlx::query("UPDATE tasks SET status='GENERATING_GOAL',revision=revision+1 WHERE id=?")
         .bind(&t.id)
         .execute(&mut *tx)
@@ -1824,4 +1834,98 @@ async fn goal_bridge_production_requires_live_readonly_job() {
     assert!(bridge.verify_readable(&f.repos[0]).await.is_err());
     bridge.revoke().await.unwrap();
     assert!(!f.dir.path().join("read-snapshots").join(&jid).exists());
+}
+
+struct OwnedTestProcess(std::process::Child);
+impl Drop for OwnedTestProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+#[tokio::test]
+async fn real_goal_cancel_request_and_restart_retain_process_proof() {
+    use atm_application::tasks::TaskCommand;
+    use atm_infrastructure::{
+        pi_rpc::ShutdownProof,
+        process_identity::{RuntimeIdentity, StopObservation},
+        readonly_git::GoalReadBroker,
+    };
+    use std::os::unix::process::CommandExt;
+    let f = Fixture::new().await;
+    let (task, jid) = running_goal_read_fixture_kind(&f, true).await;
+    f.db.begin_pi_job_launch(&jid).await.unwrap();
+    assert!(f.db.begin_pi_job_launch(&jid).await.is_err());
+    let mut process = OwnedTestProcess(
+        std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+    );
+    let identity = RuntimeIdentity::capture_owned(process.0.id() as i32).unwrap();
+    f.db.persist_pi_job_identity(&jid, &identity).await.unwrap();
+    assert!(f.db.persist_pi_job_identity(&jid, &identity).await.is_err());
+    let t = f.db.get_task(&task).await.unwrap().item;
+    let updated =
+        f.db.stop_task(
+            &task,
+            TaskCommand {
+                revision: t.revision,
+                reason: None,
+            },
+            "cancel-pi",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        updated.status,
+        atm_application::tasks::TaskStatus::GeneratingGoal
+    );
+    let pending: i64 = sqlx::query_scalar("SELECT cancel_requested FROM jobs WHERE id=?")
+        .bind(&jid)
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(pending, 1);
+    assert!(GoalReadBroker::open(&f.db, &jid).await.is_err());
+    assert!(
+        f.db.confirm_pi_job_stopped(&jid, ShutdownProof::Uncertain, true)
+            .await
+            .is_err()
+    );
+    assert!(
+        f.db.confirm_pi_job_stopped(&jid, ShutdownProof::Stopped, false)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE jobs SET status='CANCELLED' WHERE id=?")
+            .bind(&jid)
+            .execute(f.db.pool())
+            .await
+            .is_err()
+    );
+    // Restart observes but never kills this still-live process or frees capacity.
+    f.db.close().await;
+    let reopened = Database::open(f.dir.path()).await.unwrap();
+    let row: (String, i64) = sqlx::query_as("SELECT status,stopped_confirmed FROM jobs WHERE id=?")
+        .bind(&jid)
+        .fetch_one(reopened.pool())
+        .await
+        .unwrap();
+    assert_eq!(row, ("INTERRUPTED".into(), 0));
+    assert_eq!(identity.observe_stop(), StopObservation::Uncertain);
+    process.0.kill().unwrap();
+    process.0.wait().unwrap();
+    assert_eq!(identity.observe_stop(), StopObservation::Stopped);
+    reopened.close().await;
+    let reopened = Database::open(f.dir.path()).await.unwrap();
+    let row: (String, i64) = sqlx::query_as("SELECT status,stopped_confirmed FROM jobs WHERE id=?")
+        .bind(&jid)
+        .fetch_one(reopened.pool())
+        .await
+        .unwrap();
+    assert_eq!(row, ("INTERRUPTED".into(), 1));
+    reopened.close().await;
 }
