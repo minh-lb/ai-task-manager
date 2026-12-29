@@ -12,7 +12,9 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 35
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Install pinned Rust
@@ -29,6 +31,43 @@ jobs:
           cargo build --workspace --locked
           cargo run --quiet --locked -p atm-server -- --openapi > "${RUNNER_TEMP}/atm-openapi.json"
           cmp docs/contracts/openapi.json "${RUNNER_TEMP}/atm-openapi.json"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.24.0'
+      - name: Report pinned runtime versions
+        working-directory: spikes/m0
+        run: |
+          test "$(rustc +1.101.0 --version | cut -d' ' -f2)" = 1.101.0
+          rustc +1.101.0 --version
+          node --version
+          npm --version
+          git --version
+          test "$(node --version)" = v24.24.0
+          python3 -c 'import subprocess,re; v=re.search(r"\d+\.\d+\.\d+",subprocess.check_output(["git","--version"],text=True)).group(); assert tuple(map(int,v.split("."))) >= (2,43,0)'
+      - name: Verify Rust protocol spike
+        working-directory: spikes/m0
+        run: |
+          cargo +1.101.0 fmt -- --check
+          cargo +1.101.0 clippy --locked --all-targets -- -D warnings
+          cargo +1.101.0 test --locked
+          cargo +1.101.0 build --locked
+      - name: Install locked Pi and Next
+        working-directory: spikes/m0
+        run: |
+          npm ci --no-audit --no-fund
+          test "$(./node_modules/.bin/pi --version)" = 1.12.0
+      - name: Exercise real Pi RPC against local fixture
+        working-directory: spikes/m0
+        run: python3 smoke_rpc.py
+      - name: Build Next static export and serve via Rust
+        working-directory: spikes/m0
+        run: |
+          npm run build
+          python3 smoke_static.py
+      - name: Docker confinement and descendant cancellation
+        if: runner.os == 'Linux'
+        working-directory: spikes/m0
+        run: python3 smoke_sandbox.py
   web-and-e2e:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
