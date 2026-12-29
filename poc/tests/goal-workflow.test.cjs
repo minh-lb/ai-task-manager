@@ -56,7 +56,7 @@ test('goal revision versions pending draft; approved goal cannot be edited', () 
   assert.equal(json('tasks[0].goal.version'), 2);
   assert.equal(json('tasks[0].goalHistory.length'), 1);
   assert.match(json('tasks[0].goal.criteria'), /expired refresh tokens/);
-  run(`approveGoal('${t.id}')`);
+  run(`approveGoal('${t.id}',2)`);
   assert.equal(json('tasks[0].status'), 'Queued');
   assert.equal(json('tasks[0].goal.state'), 'approved');
   run(`saveGoalEdit({preventDefault(){},target:{fields:{feedback:'Bypass checks'}}},'${t.id}',true)`);
@@ -67,7 +67,7 @@ test('goal revision versions pending draft; approved goal cannot be edited', () 
 test('workflow fails, retries and completes only after final Verify goal passes', () => {
   const { newTask, run, json } = setup();
   const t = newTask();
-  run(`approveGoal('${t.id}');act('${t.id}');simulateStep('${t.id}',true);simulateStep('${t.id}',false)`);
+  run(`approveGoal('${t.id}',1);act('${t.id}');simulateStep('${t.id}',true);simulateStep('${t.id}',false)`);
   assert.equal(json('tasks[0].status'), 'Failed');
   assert.equal(json('tasks[0].stepIndex'), 1);
   run(`act('${t.id}');simulateStep('${t.id}',true);simulateStep('${t.id}',true)`);
@@ -83,8 +83,25 @@ test('single Agent mode also requires goal approval and final verification', () 
   const t = newTask('agent');
   assert.equal(t.workflow, null);
   assert.deepEqual(json('executionSteps(tasks[0])'), ['Developer', 'Verify goal']);
-  run(`approveGoal('${t.id}');act('${t.id}');simulateStep('${t.id}',true)`);
+  run(`approveGoal('${t.id}',1);act('${t.id}');simulateStep('${t.id}',true)`);
   assert.equal(json('tasks[0].status'), 'Verifying');
   run(`simulateStep('${t.id}',true)`);
   assert.equal(json('tasks[0].status'), 'Completed');
+});
+
+test('stale goal approval cannot approve a newly revised draft', () => {
+  const { newTask, run, json } = setup();
+  const t = newTask();
+  run(`saveGoalEdit({preventDefault(){},target:{fields:{feedback:'Review the new scope'}}},'${t.id}',true)`);
+  run(`approveGoal('${t.id}',1)`);
+  assert.equal(json('tasks[0].status'), 'Awaiting approval');
+  assert.equal(json('tasks[0].goal.state'), 'pending');
+  run(`approveGoal('${t.id}',2)`);
+  assert.equal(json('tasks[0].status'), 'Queued');
+});
+
+test('task form rejects repository IDs outside the selected project', () => {
+  const { run, json } = setup();
+  run("createTask({preventDefault(){},target:{fields:{title:'Invalid scope',project:'engineering-playground',repositoryIds:['engineering-frontend','legacy-web-example'],mode:'workflow',workflowIndex:'0',prompt:'Implement'}}});");
+  assert.equal(json('tasks.length'), 7);
 });

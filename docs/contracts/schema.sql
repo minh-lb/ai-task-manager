@@ -1,4 +1,4 @@
--- AI Task Manager design contract, revision 0.1 (not yet a production migration).
+-- AI Task Manager design contract, revision 0.2 (not yet a production migration).
 -- Execute foreign_keys on each connection; configure WAL / busy_timeout / durability in server startup.
 PRAGMA foreign_keys = ON;
 
@@ -18,7 +18,7 @@ CREATE TABLE repositories (
 CREATE INDEX repo_physical_idx ON repositories(common_dir_key);
 CREATE TABLE providers (
   id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, config_json TEXT NOT NULL CHECK(json_valid(config_json)),
-  credential_ref TEXT, revision INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL
+  credential_ref TEXT, revision INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, archived_at TEXT
 );
 -- Provider credential_ref is an opaque keyring identifier, never an API key.
 CREATE TABLE tool_policies (
@@ -110,18 +110,20 @@ CREATE TABLE executions (
     'BLOCKED','STOPPING','STOPPED','INTERRUPTED','COMPLETED','FAILED')),
   runner_id TEXT, claim_token TEXT NOT NULL UNIQUE, runner_identity_json TEXT CHECK(runner_identity_json IS NULL OR json_valid(runner_identity_json)),
   heartbeat_at TEXT, stopped_confirmed INTEGER NOT NULL DEFAULT 0 CHECK(stopped_confirmed IN (0,1)),
-  fix_rounds INTEGER NOT NULL DEFAULT 0 CHECK(fix_rounds>=0), workspace_digest TEXT, failure_reason TEXT,
+  fix_rounds INTEGER NOT NULL DEFAULT 0 CHECK(fix_rounds>=0), workspace_digest TEXT, candidate_digest TEXT, failure_reason TEXT,
+  pending_repair_json TEXT CHECK(pending_repair_json IS NULL OR json_valid(pending_repair_json)),
   revision INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT,
-  UNIQUE(task_id,run_number), UNIQUE(id,goal_id), UNIQUE(id,goal_id,goal_hash),
+  UNIQUE(task_id,run_number), UNIQUE(id,goal_id), UNIQUE(id,goal_id,goal_hash), UNIQUE(id,goal_hash), UNIQUE(id,claim_token),
   FOREIGN KEY(task_id,goal_id,goal_hash) REFERENCES goal_approvals(task_id,goal_id,content_hash),
-  CHECK(status NOT IN ('COMPLETED','STOPPED') OR stopped_confirmed=1)
+  CHECK(status NOT IN ('COMPLETED','STOPPED','FAILED') OR stopped_confirmed=1)
 );
 CREATE UNIQUE INDEX task_one_active_execution ON executions(task_id)
   WHERE status IN ('PREPARING','RUNNING','VERIFYING','FIXING','AWAITING_ACCEPTANCE','BLOCKED','STOPPING','INTERRUPTED');
 CREATE INDEX execution_capacity_idx ON executions(status);
 CREATE TABLE repo_locks (
   common_dir_key TEXT PRIMARY KEY, execution_id TEXT NOT NULL REFERENCES executions(id),
-  claim_token TEXT NOT NULL, acquired_at TEXT NOT NULL, heartbeat_at TEXT
+  claim_token TEXT NOT NULL, acquired_at TEXT NOT NULL, heartbeat_at TEXT,
+  FOREIGN KEY(execution_id,claim_token) REFERENCES executions(id,claim_token)
 );
 CREATE TABLE execution_repositories (
   execution_id TEXT NOT NULL REFERENCES executions(id), repository_id TEXT NOT NULL REFERENCES repositories(id),
@@ -175,7 +177,8 @@ CREATE TABLE manual_acceptances (
   id TEXT PRIMARY KEY, execution_id TEXT NOT NULL REFERENCES executions(id),
   goal_hash TEXT NOT NULL, evidence_digest TEXT NOT NULL, decision TEXT NOT NULL CHECK(decision IN ('accept','reject')),
   reason TEXT, actor TEXT NOT NULL CHECK(actor='operator'), created_at TEXT NOT NULL,
-  CHECK(decision!='reject' OR length(trim(coalesce(reason,'')))>0)
+  CHECK(decision!='reject' OR length(trim(coalesce(reason,'')))>0),
+  FOREIGN KEY(execution_id,goal_hash) REFERENCES executions(id,goal_hash)
 );
 CREATE TABLE jobs (
   id TEXT PRIMARY KEY, task_id TEXT REFERENCES tasks(id), chat_session_id TEXT REFERENCES chat_sessions(id),
@@ -186,6 +189,10 @@ CREATE TABLE jobs (
   CHECK((kind='chat' AND chat_session_id IS NOT NULL AND task_id IS NULL)
      OR (kind!='chat' AND task_id IS NOT NULL AND chat_session_id IS NULL))
 );
+CREATE UNIQUE INDEX one_active_goal_job ON jobs(task_id)
+  WHERE kind IN ('goal_generate','goal_revise') AND status IN ('QUEUED','RUNNING');
+CREATE UNIQUE INDEX one_active_chat_job ON jobs(chat_session_id)
+  WHERE kind='chat' AND status IN ('QUEUED','RUNNING');
 CREATE TABLE chat_sessions (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
   agent_version_id TEXT NOT NULL REFERENCES agent_versions(id),
@@ -247,3 +254,16 @@ WHEN NOT EXISTS(SELECT 1 FROM tasks t WHERE t.id=NEW.task_id AND t.status='QUEUE
 BEGIN SELECT RAISE(ABORT,'queue requires current approval'); END;
 CREATE TRIGGER tool_policy_no_update BEFORE UPDATE ON tool_policies BEGIN SELECT RAISE(ABORT,'policy version immutable'); END;
 CREATE TRIGGER skill_version_no_update BEFORE UPDATE ON skill_versions BEGIN SELECT RAISE(ABORT,'skill version immutable'); END;
+
+-- Approval must precede transition to QUEUED in the same transaction.
+CREATE TRIGGER approve_current_draft BEFORE INSERT ON goal_approvals
+WHEN NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id=NEW.task_id
+  AND t.status='AWAITING_APPROVAL' AND t.current_goal_id=NEW.goal_id)
+BEGIN SELECT RAISE(ABORT,'approval requires current draft'); END;
+CREATE TRIGGER execution_snapshot_no_update
+BEFORE UPDATE OF id,task_id,goal_id,goal_hash,run_number,snapshot_json,claim_token
+ON executions BEGIN SELECT RAISE(ABORT,'execution snapshot immutable'); END;
+CREATE TRIGGER agent_version_no_delete BEFORE DELETE ON agent_versions BEGIN SELECT RAISE(ABORT,'agent history immutable'); END;
+CREATE TRIGGER workflow_version_no_delete BEFORE DELETE ON workflow_versions BEGIN SELECT RAISE(ABORT,'workflow history immutable'); END;
+CREATE TRIGGER tool_policy_no_delete BEFORE DELETE ON tool_policies BEGIN SELECT RAISE(ABORT,'policy history immutable'); END;
+CREATE TRIGGER skill_version_no_delete BEFORE DELETE ON skill_versions BEGIN SELECT RAISE(ABORT,'skill history immutable'); END;

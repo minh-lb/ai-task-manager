@@ -1,0 +1,26 @@
+name: Design checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  contracts-and-poc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+      - name: Validate design contract
+        run: |
+          python3 docs/contracts/check_schema.py
+          python3 docs/contracts/check_traceability.py
+      - name: Verify simulated UI workflow
+        run: |
+          node --check poc/app.js
+          node --test poc/tests/goal-workflow.test.cjs
+      - name: Check whitespace
+        if: github.event_name == 'pull_request'
+        run: git diff --check HEAD^ HEAD

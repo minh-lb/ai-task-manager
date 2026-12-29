@@ -1,7 +1,7 @@
 # Software Requirements Specification — AI Task Manager
 
-**Phiên bản:** 0.2 · **Trạng thái:** Draft for review  
-**Phạm vi:** Local single-user Agent Orchestrator tích hợp Pi Agent  
+**Phiên bản:** 0.3 · **Trạng thái:** Baseline để triển khai theo từng milestone
+**Phạm vi:** Local single-user Agent Orchestrator tích hợp Pi Agent
 **Nguồn yêu cầu:** Thiết kế đã thống nhất và UI POC; những mặc định chưa được chốt được đánh dấu [Đề xuất].
 
 ## 1. Mục tiêu và phạm vi
@@ -142,8 +142,8 @@ Mức ưu tiên: **M** = bắt buộc MVP; **S** = nên có. Mỗi FR có điề
 | FR-T04 | M | Task vào Awaiting Approval sau khi có draft hợp lệ. Không tạo execution sửa code, cấp worktree ghi hoặc chạy tool ghi trước khi duyệt Goal. Không thể bỏ qua gate qua UI, API, retry hay Workflow shortcut. |
 | FR-T05 | M | Người dùng sửa trực tiếp hoặc yêu cầu AI điều chỉnh Goal; tạo version mới, giữ lịch sử, không tự duyệt phiên bản mới. |
 | FR-T06 | M | Duyệt Goal là hành động explicit của operator. Xác thực version/hash hiện tại, ghi audit event và approval record. Mọi request approve stale bị từ chối. Agent không có quyền gọi API approve. |
-| FR-T07 | M | Sau duyệt, Goal bất biến; đưa Task vào Queued. Scheduler chạy khi được phép và có slot; [Đề xuất] chế độ Manual Run hoặc Auto Start. |
-| FR-T08 | M | Nếu cần đổi phạm vi sau khi duyệt, dừng/đưa run về điểm an toàn, tạo Goal version mới và yêu cầu duyệt lại. Mọi Execution tiếp theo dùng version mới; run cũ vẫn truy vết được. |
+| FR-T07 | M | Sau duyệt, Goal bất biến; đưa Task vào Queued. Scheduler chạy khi được phép và có slot; Manual Run mặc định; Auto Start chỉ khi người dùng chọn rõ ràng. |
+| FR-T08 | M | Nếu cần đổi phạm vi sau khi duyệt, dừng/đưa run về điểm an toàn, tạo Goal version mới và yêu cầu duyệt lại. Mọi Execution tiếp theo dùng version mới; base commit, Agent/Workflow/check/policy và provider material là một phần Goal đã duyệt; run cũ vẫn truy vết được. |
 | FR-T09 | M | Hỗ trợ lỗi generate/revision: lưu input, hiển thị lỗi, retry mà không tạo Goal giả hoặc cho chạy. |
 | FR-T10 | M | Danh sách Task có tìm kiếm, lọc theo Project/trạng thái, run/stop/retry phù hợp trạng thái; xem chi tiết và logs. Hiển thị Goal version, tiến độ và workflow step hiện tại. |
 
@@ -155,7 +155,7 @@ Mức ưu tiên: **M** = bắt buộc MVP; **S** = nên có. Mỗi FR có điề
 | FR-A02 | M | Tích hợp Pi qua adapter; tạo session theo step, truyền Goal, repo allowlist và input evidence, nhận event/tool call/response/exit, gửi cancel. Lỗi runtime được ánh xạ thành kết quả step rõ ràng. |
 | FR-W01 | M | Tạo/chỉnh sửa Workflow tái sử dụng trong Settings, version hóa. Bước gồm id, tên, Agent hoặc check, input/output, timeout, bắt buộc/tùy chọn, điều kiện pass/fail. |
 | FR-W02 | M | Kiểm tra Workflow hợp lệ: có điểm bắt đầu/kết thúc, Agent tham chiếu tồn tại, không có vòng lặp vô hạn; retry loop có giới hạn. Bắt buộc Verify Goal trước Completed. |
-| FR-W03 | M | Tại Task, chọn Single Agent hoặc Workflow, snapshot version khi chạy. Workflow chỉ tạo một Task cấp nghiệp vụ, không tạo Task độc lập cho mỗi step. |
+| FR-W03 | M | Tại Task, chọn Single Agent hoặc Workflow, snapshot version khi duyệt, kiểm tra lại khi chạy. Workflow chỉ tạo một Task cấp nghiệp vụ, không tạo Task độc lập cho mỗi step. |
 | FR-W04 | M | Chạy tuần tự mặc định; [Đề xuất] hỗ trợ nhánh song song sau MVP hoặc khi repo locks cho phép. Step bắt buộc chỉ chạy khi dependency đạt yêu cầu. |
 | FR-W05 | M | Mọi Agent nhận Goal version đã duyệt, scope, constraints và tiêu chí; nếu gặp mâu thuẫn/nguy cơ vượt scope thì yêu cầu operator đổi Goal. |
 | FR-W06 | M | Workflow thay đổi không được làm biến đổi Execution đang chạy; lần chạy sau phải dùng version đã chọn/được xác nhận. |
@@ -164,13 +164,13 @@ Mức ưu tiên: **M** = bắt buộc MVP; **S** = nên có. Mỗi FR có điề
 
 | ID | Mức | Yêu cầu / điều kiện nghiệm thu |
 |---|---|---|
-| FR-E01 | M | Hàng đợi persistent; dispatch chỉ Task có Goal approval hợp lệ, slot còn đủ và repo locks được cấp. [Đề xuất] max concurrent executions = 3, cấu hình 1–10. |
+| FR-E01 | M | Hàng đợi persistent; dispatch chỉ Task có Goal approval hợp lệ, slot còn đủ và repo locks được cấp. Max concurrent executions = 3 mặc định, cấu hình 1–10. |
 | FR-E02 | M | Mỗi execution có workspace riêng cho từng repo (Git worktree hoặc cách cô lập tương đương đã được kiểm chứng). Ghi base SHA và working branch; không tự ghi vào thư mục làm việc chính. |
 | FR-E03 | M | Cấp tất cả tài nguyên repo cần thiết theo thứ tự ổn định, hoặc rollback phần đã cấp; tránh deadlock và chạy trùng không an toàn. Không silently stash/checkout/force-reset thay đổi của user. |
-| FR-E04 | M | Agent chỉ có quyền trên repo đã chọn và thư mục được cấp; kiểm tra path traversal/symlink tại lớp tool permission và sandbox OS khi khả dụng. Không tự động cấp quyền bởi nội dung từ repo/LLM. |
-| FR-E05 | M | Run/Stop/Retry: stop yêu cầu hủy session và xác nhận tiến trình con đã dừng trước khi giải phóng lock. Retry giữ Goal đã duyệt, lưu attempt, không ghi đè log/evidence cũ. Không retry ngoài giới hạn. |
+| FR-E04 | M | Agent chỉ có quyền trên repo đã chọn và thư mục được cấp; kiểm tra path traversal/symlink tại lớp tool permission và sandbox OS đã được xác minh; không chạy thật nếu không có sandbox cưỡng chế được. Không tự động cấp quyền bởi nội dung từ repo/LLM. |
+| FR-E05 | M | Run/Stop/Retry: stop yêu cầu hủy session và xác nhận tiến trình con đã dừng trước khi giải phóng lock. Retry giữ Goal đã duyệt nếu material không đổi, tạo Execution mới từ base đã duyệt sau khi xác nhận run cũ dừng; không ghi đè log/evidence cũ. Không retry ngoài giới hạn. |
 | FR-E06 | M | Timeout/rate limit/network lỗi phân loại transient hoặc permanent; transient retry có backoff, max attempts; lỗi cần user đầu vào chuyển trạng thái Blocked. [Đề xuất] auto-fix max 5 vòng, max 3 lần retry transient; cả hai cấu hình riêng. |
-| FR-E07 | M | Persist trạng thái nguyên tử; restart phát hiện task Running không còn runner, chuyển Interrupted, giữ workspace/logs, yêu cầu reconcile trước resume/retry. Không tự khởi chạy trùng. |
+| FR-E07 | M | Persist trạng thái nguyên tử; restart phát hiện task Running không còn runner, chuyển Interrupted, giữ workspace/logs, yêu cầu reconcile trước Retry. Không tự khởi chạy trùng. |
 | FR-E08 | M | Sự kiện execution có sequence/timestamp/correlation ID; reconnect lấy snapshot và event chưa nhận, tránh duplicate/out-of-order UI state. |
 | FR-E09 | M | Không tự push/merge/deploy hoặc sửa cấu hình ngoài scope; yêu cầu user xác nhận thao tác ghi remote và destructive. Workspace giữ lại khi lỗi; cleanup an toàn khi không còn chạy và operator chấp thuận nếu có thay đổi chưa lưu. |
 
@@ -182,7 +182,7 @@ Mức ưu tiên: **M** = bắt buộc MVP; **S** = nên có. Mỗi FR có điề
 | FR-V02 | M | Các bước verifier chạy checks đã cấu hình cho từng repo: build/lint/unit/E2E/regression khi phù hợp; kiểm tra Git diff không vượt repo/scope và đối chiếu yêu cầu nghiệp vụ. Không mặc định mọi loại check áp dụng cho mọi task; N/A cần rationale và chính sách cho phép. |
 | FR-V03 | M | Reviewer/Verifier nhận Goal và kết quả execution; feedback có criterion ID, evidence và severity; không chỉ trả về kết luận không giải thích. |
 | FR-V04 | M | Nếu fail có thể sửa, gửi feedback về Developer Agent, tăng fix attempt, chạy lại các check bị ảnh hưởng và mandatory checks theo policy. Đạt giới hạn -> Failed; không tự giảm tiêu chí hoặc sửa Goal để qua kiểm chứng. |
-| FR-V05 | M | Task chỉ Completed nếu Goal approval gắn đúng snapshot, tất cả required steps và criteria Pass có evidence còn hiệu lực, không còn blocker chưa xử lý, mọi cổng manual review bắt buộc đã được operator duyệt. |
+| FR-V05 | M | Task chỉ Completed nếu Goal approval gắn đúng snapshot, tất cả required steps, mandatory checks và criteria Pass có evidence còn hiệu lực, không còn blocker chưa xử lý, mọi cổng manual review bắt buộc đã được operator duyệt. |
 | FR-V06 | M | Manual acceptance nếu cần: hiển thị evidence, ghi quyết định người dùng, thời gian và phiên bản; reject đưa về Fixing/Blocked với lý do, không fake test evidence. |
 | FR-V07 | M | Hiển thị summary cuối: Goal version, repo/branch, changes, step results, test results, outstanding risks và đường dẫn artifact. Không khẳng định không còn lỗi. |
 
@@ -190,7 +190,7 @@ Mức ưu tiên: **M** = bắt buộc MVP; **S** = nên có. Mỗi FR có điề
 
 | ID | Mức | Yêu cầu / điều kiện nghiệm thu |
 |---|---|---|
-| FR-C01 | M | Chat với Agent theo Project/repo context được chọn; lịch sử local, có cancel. Chat không được bypass workflow Goal gate để thực thi thay đổi của Task. Chat ghi file phải có scope/ủy quyền riêng rõ ràng; [Đề xuất] chat mặc định read-only. |
+| FR-C01 | M | Chat với Agent theo Project/repo context được chọn; lịch sử local, có cancel. Chat không được bypass workflow Goal gate để thực thi thay đổi của Task. MVP Chat chỉ đọc context đã chọn; muốn thay đổi source cần tạo Task và duyệt Goal. |
 | FR-S01 | M | Settings gồm General, Agents, Workflows. Cấu hình concurrency, runtime/provider, timeout, retry/fix limit, theme; validate trước khi lưu. |
 | FR-S02 | M | Lưu task, Goal versions/approval, execution, audit và logs cục bộ; hỗ trợ restart và truy xuất lịch sử. Provider credentials giữ trong OS keyring hoặc file secrets có quyền hạn chế, không tiếp xúc UI sau khi lưu. |
 | FR-S03 | S | Export kết quả Task (Goal, evidence và summary) dạng Markdown/JSON; cho phép cấu hình retention logs, bảo vệ evidence còn tham chiếu. |
@@ -229,7 +229,7 @@ stateDiagram-v2
   Completed --> [*]
 ```
 
-Trạng thái nội bộ dùng enum ổn định; UI hiển thị văn bản ngắn gọn. Dừng/interrupt cũng áp dụng cho Fixing và Verifying. Chuyển trạng thái phải được validate server-side và ghi audit event. Trạng thái Completed là terminal cho một Execution; thay đổi yêu cầu mới tạo Task khác. Retry thất bại sau giới hạn cần quyết định operator và execution/attempt mới được ghi lại.
+Trạng thái nội bộ dùng enum ổn định; UI hiển thị văn bản ngắn gọn. Dừng/interrupt cũng áp dụng cho Fixing và Verifying. Chuyển trạng thái phải được validate server-side và ghi audit event. Trạng thái Completed là terminal cho Task và Execution; thay đổi yêu cầu mới tạo Task khác. Retry thất bại sau giới hạn cần quyết định operator và execution/attempt mới được ghi lại.
 
 ### 5.1. Use case chính — Create Task to complete
 
@@ -239,7 +239,7 @@ Trạng thái nội bộ dùng enum ổn định; UI hiển thị văn bản ng�
 2. Task Manager tạo Task, gọi Pi trong chế độ đọc được giới hạn để đề xuất Goal.
 3. User xem Goal; chỉnh sửa hoặc yêu cầu revision nếu cần. Chưa duyệt thì không có code execution.
 4. User duyệt version hiện tại. Hệ thống atomically lưu approval và đưa Task vào queue.
-5. Scheduler snapshot Goal/Workflow/Agent/repo config, cấp workspace/lock, chạy từng bước.
+5. Scheduler đối chiếu snapshot Goal/Workflow/Agent/repo config đã duyệt, cấp workspace/lock từ base SHA đã duyệt, chạy từng bước.
 6. Reviewer và verifier kiểm tra, lưu evidence; nếu không đạt, auto-fix/recheck trong policy.
 7. Đạt mọi cổng thì Completed; nếu chưa, Failed hoặc Blocked/Awaiting Acceptance tương ứng.
 8. User xem summary, diff/test evidence/log, quyết định merge/push riêng nếu cần.
@@ -327,6 +327,8 @@ Pi adapter Rust quản lý lifecycle tiến trình Pi/Node.js qua Tokio Process 
 | MVP-3 | Verify Goal evidence, retry/auto-fix, approval/permission tests, packaging và smoke Pi thật. |
 
 Cần chốt khi triển khai: phiên bản Pi và contract RPC JSONL; phiên bản Rust/Axum/Tokio/SQLx, cơ chế đóng gói frontend production và binary đa nền tảng; chính sách tool/sandbox trên từng OS; cách chọn và chuẩn hóa các check theo repo; policy commit/push/merge; retention/backup; giới hạn timeout/token/cost. Không được diễn giải POC là bằng chứng kiểm chứng tích hợp thật.
+
+Chi tiết quyết định triển khai, state transitions, contract API, snapshot/verification và giới hạn được thống nhất trong [TDD](TDD.md) và [Execution contract](contracts/EXECUTION_CONTRACT.md); M0 phải chứng minh runtime/sandbox trước khi chạy thật.
 
 ## 11. Ranh giới POC
 

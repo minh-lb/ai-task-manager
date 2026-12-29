@@ -45,6 +45,15 @@ execute("INSERT INTO repo_locks(common_dir_key,execution_id,claim_token,acquired
 rejects("duplicate physical repo lock","INSERT INTO repo_locks(common_dir_key,execution_id,claim_token,acquired_at) VALUES ('/repo1/.git','e','token1',?)",(now,))
 rejects("stop without termination proof","UPDATE executions SET status='STOPPED' WHERE id='e'")
 rejects("complete without termination proof","UPDATE executions SET status='COMPLETED' WHERE id='e'")
+# Same task but old approved Goal must never be inserted as a new approval.
+execute("INSERT INTO goal_versions(id,task_id,version,content_json,content_hash,created_at) VALUES ('g2','t',2,'{}',?,?)",(digest,now))
+rejects("approval outside current draft","INSERT INTO goal_approvals VALUES ('t','g2',?,'operator',?)",(digest,now))
+rejects("lock must match execution fence","INSERT INTO repo_locks(common_dir_key,execution_id,claim_token,acquired_at) VALUES ('/repo2/.git','e','wrong',?)",(now,))
+rejects("acceptance must match execution goal","INSERT INTO manual_acceptances VALUES ('ma','e',?,?,'accept',NULL,'operator',?)",('b'*64,digest,now))
+rejects("execution snapshot immutable","UPDATE executions SET snapshot_json=? WHERE id='e'", ('{"replaced":true}',))
+execute("INSERT INTO jobs(id,task_id,kind,status,request_json,created_at,updated_at) VALUES ('j','t','goal_generate','RUNNING','{}',?,?)",(now,now))
+rejects("duplicate active goal job","INSERT INTO jobs(id,task_id,kind,status,request_json,created_at,updated_at) VALUES ('j2','t','goal_revise','QUEUED','{}',?,?)",(now,now))
+rejects("terminal failure without termination proof","UPDATE executions SET status='FAILED' WHERE id='e'")
 db.commit()
 assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 assert db.execute("PRAGMA integrity_check").fetchone()[0] == 'ok'

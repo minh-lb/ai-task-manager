@@ -18,7 +18,7 @@ Open http://127.0.0.1:8080.
 2. Select Tasks → New task. Enter a title and instructions, select a project and one or more repositories, then select a workflow (or a single Agent).
 3. Select Generate goal. The prototype creates a deterministic example proposal, marked Awaiting approval.
 4. Review the objective, scope, acceptance criteria and constraints. Edit or request a simulated revision to create a new numbered version.
-5. Approve & queue. The approved Goal is no longer editable in this interface.
+5. Approve & queue for the currently displayed version. A stale approval after revision is rejected; the approved Goal is no longer editable in this interface.
 6. Run task. Use Pass step or Fail step to simulate execution. Retry a failed step. Final completion requires every simulated step, including Verify goal, to pass.
 
 Chat, agent settings, workflow configuration, search, filters and Dark/Light mode are also available.
