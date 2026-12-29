@@ -1,6 +1,6 @@
 # Software Requirements Specification — AI Task Manager
 
-**Phiên bản:** 0.1 · **Trạng thái:** Draft for review  
+**Phiên bản:** 0.2 · **Trạng thái:** Draft for review  
 **Phạm vi:** Local single-user Agent Orchestrator tích hợp Pi Agent  
 **Nguồn yêu cầu:** Thiết kế đã thống nhất và UI POC; những mặc định chưa được chốt được đánh dấu [Đề xuất].
 
@@ -48,10 +48,36 @@ Dịch vụ SaaS đa người dùng, đăng nhập/phân quyền tổ chức, re
 ### 2.1. Ràng buộc kiến trúc
 
 - Task Manager là công cụ độc lập có Web UI chạy local, phân phối qua npm/CLI; không yêu cầu login.
-- Pi là runtime thực thi; không xây dựng lại agent harness. Cần xác nhận API SDK/RPC và phiên bản Pi khi triển khai.
+- Pi Agent (Node.js) là runtime thực thi độc lập; không xây dựng lại agent harness. Backend Rust giao tiếp với tiến trình Pi qua RPC JSONL trên stdin/stdout, thông qua Pi Adapter. Phiên bản Pi và contract RPC cụ thể phải được pin và kiểm chứng trước khi triển khai.
 - Chỉ bind loopback mặc định; không coi không-login là cho phép truy cập từ mạng ngoài.
-- [Đề xuất] TypeScript/Node.js, Next.js UI, Fastify API, SQLite, hàng đợi SQLite-backed, WebSocket cho sự kiện, Git worktree cho cô lập thay đổi. Đây là hướng kỹ thuật, không bắt buộc đổi công nghệ nếu vẫn đáp ứng yêu cầu.
+- **Công nghệ backend Rust + Axum đã được thống nhất.** Tokio quản lý async I/O, tác vụ và tiến trình Pi; SQLite + SQLx lưu trạng thái và queue; WebSocket truyền sự kiện; Git CLI và Git worktree quản lý repository/workspace. Frontend sử dụng Next.js + TypeScript.
 - Lưu cục bộ không đồng nghĩa inference cục bộ: model provider bên ngoài có thể nhận nội dung được gửi. Phải hiển thị provider và chính sách dữ liệu khi chạy.
+
+### 2.2. Technology stack
+
+| Thành phần | Công nghệ đã chọn | Trách nhiệm |
+|---|---|---|
+| Frontend | Next.js, TypeScript | Web UI local, 4 màn hình quản lý; không chạy Agent hoặc Git trực tiếp. |
+| Backend | Rust, Axum | HTTP API, domain state machine, approval gate, scheduler, orchestration và verification. |
+| Async runtime | Tokio | Async I/O, concurrency, cancellation và quản lý tiến trình con (Tokio Process). |
+| Agent runtime | Pi Agent trên Node.js | Thực thi Agent, model/tool/session; process riêng biệt gọi qua RPC JSONL. |
+| Database | SQLite, SQLx | Persistent task/goal/approval/execution/audit, transaction và migration. |
+| Task queue | SQLite-backed queue | Điều phối task persistent, atomic claim, retry và recovery; không bắt buộc Redis/broker bên ngoài. |
+| Realtime | WebSocket | Truyền trạng thái và log từ backend tới frontend. |
+| Repository management | Git CLI, Git worktree | Quản lý branch/workspace, isolation, diff và evidence. |
+| Distribution | npm CLI + Rust binary | Khởi động ứng dụng local, phân phối binary theo OS/architecture; Pi và Node.js vẫn là runtime dependency. |
+
+```mermaid
+flowchart TD
+  UI[Next.js UI] <-->|HTTP + WebSocket| API[Rust / Axum backend]
+  API --> ORCH[Tokio scheduler and workflow engine]
+  ORCH --> DB[(SQLite / SQLx)]
+  ORCH --> GIT[Git CLI / worktree]
+  ORCH <-->|RPC JSONL over stdin/stdout| PI[Pi Agent / Node.js process]
+  PI --> LLM[Configured model provider]
+```
+
+Rust được lựa chọn nhằm giảm overhead của orchestration, kiểm soát tài nguyên và quản lý tiến trình đồng thời. Không giả định Rust làm tăng tốc inference của LLM. Cần benchmark CPU, RAM, độ trễ hàng đợi và cancellation ở mức concurrency thực tế theo NFR-07; chưa có số liệu benchmark xác nhận. Chi tiết cấu trúc crate/module, schema migration, API contract và packaging được mô tả trong tài liệu thiết kế kỹ thuật khi triển khai.
 
 ## 3. Mô hình nghiệp vụ
 
@@ -263,14 +289,14 @@ Dark/Light mode, trạng thái không dựa riêng vào màu sắc, keyboard nav
 | NFR-05 | M | Isolation: một execution không sửa working directory chính hoặc repo ngoài scope; kiểm thử repo locks và path canonicalization trên macOS/Linux. |
 | NFR-06 | M | Usability: 4 menu, không cần build dashboard để quản lý Task; các action quan trọng có label và keyboard focus; thông báo lỗi có hướng xử lý. |
 | NFR-07 | S | [Đề xuất] trên máy dev phổ thông, với 1.000 task local, list/filter p95 ≤ 300 ms; event updates p95 ≤ 1 s sau khi server nhận; không tính latency LLM. Benchmark ghi rõ máy và dữ liệu. |
-| NFR-08 | M | Installation: npm CLI có start/stop hoặc foreground process, cấu hình local; [Đề xuất] macOS/Linux trước, Windows tùy khả năng Pi và sandbox. |
+| NFR-08 | M | Installation: npm CLI cung cấp start/stop hoặc foreground process, phân phối Rust backend binary theo nền tảng và kiểm tra Pi/Node.js runtime đã cài đặt, đúng phiên bản hỗ trợ; báo lỗi rõ nếu thiếu dependency. [Đề xuất] macOS/Linux trước, Windows tùy khả năng Pi và sandbox. |
 | NFR-09 | M | Maintainability: tách domain/task state machine, persistence, orchestration, Pi adapter, verification, UI; mockable adapter và typed contracts. Migration DB có kiểm thử và backup/recovery. |
 
 ## 8. Ranh giới tích hợp [Đề xuất]
 
 API local cần các operation tương ứng với FR, không khóa chi tiết transport: Project CRUD, Repository CRUD, Task create/list/detail, Goal proposal/revision/approval, Run/Stop/Retry, Step/evidence query, Workflow/Agent CRUD/version, Chat/session, event stream. Mỗi mutation có idempotency/concurrency guard khi phù hợp; approval nhận goalVersion + contentHash, không nhận chỉ taskId kèm boolean.
 
-Pi adapter cung cấp session lifecycle, prompt với Goal snapshot, stream events, tool policy, cancel, exit/result; kiểm chứng tài liệu chính thức của phiên bản được sử dụng trước khi triển khai. Không giả định Pi tự có tất cả chức năng orchestration/sandbox.
+Pi adapter Rust quản lý lifecycle tiến trình Pi/Node.js qua Tokio Process và RPC JSONL: session, prompt với Goal snapshot, stream events, tool policy, cancel, exit/result. stdout dành cho protocol, stderr dành cho diagnostics; phải xử lý framing, timeout, phiên bản protocol và lỗi tiến trình. Việc cancel tiến trình con phải được xác nhận trước khi giải phóng lock. Kiểm chứng tài liệu chính thức của phiên bản Pi trước khi triển khai; không giả định Pi tự có tất cả chức năng orchestration/sandbox.
 
 ## 9. Nghiệm thu MVP
 
@@ -300,7 +326,7 @@ Pi adapter cung cấp session lifecycle, prompt với Goal snapshot, stream even
 | MVP-2 | Pi adapter, queue/recovery, repo isolation, event stream, Agent/workflow execution. |
 | MVP-3 | Verify Goal evidence, retry/auto-fix, approval/permission tests, packaging và smoke Pi thật. |
 
-Cần chốt khi triển khai: phiên bản Pi và contract SDK/RPC; chính sách tool/sandbox trên từng OS; cách chọn và chuẩn hóa các check theo repo; policy commit/push/merge; retention/backup; giới hạn timeout/token/cost. Không được diễn giải POC là bằng chứng kiểm chứng tích hợp thật.
+Cần chốt khi triển khai: phiên bản Pi và contract RPC JSONL; phiên bản Rust/Axum/Tokio/SQLx, cơ chế đóng gói frontend production và binary đa nền tảng; chính sách tool/sandbox trên từng OS; cách chọn và chuẩn hóa các check theo repo; policy commit/push/merge; retention/backup; giới hạn timeout/token/cost. Không được diễn giải POC là bằng chứng kiểm chứng tích hợp thật.
 
 ## 11. Ranh giới POC
 
