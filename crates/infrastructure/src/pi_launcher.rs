@@ -351,7 +351,7 @@ impl PrivateSession {
         Ok(())
     }
 }
-fn provider_identity(kind: ProviderKind) -> (&'static str, &'static str) {
+pub(crate) fn provider_identity(kind: ProviderKind) -> (&'static str, &'static str) {
     match kind {
         ProviderKind::Openai => ("openai", "OPENAI_API_KEY"),
         ProviderKind::Anthropic => ("anthropic", "ANTHROPIC_API_KEY"),
@@ -359,6 +359,29 @@ fn provider_identity(kind: ProviderKind) -> (&'static str, &'static str) {
     }
 }
 impl Database {
+    /// Trusted manager startup only. No API for changing executable paths.
+    pub async fn configure_pi_runtime(&self, node: &Path, root: &Path) -> Result<()> {
+        let bundle = RuntimeBundle::open(node, root).await?;
+        self.pi_runtime
+            .set(std::sync::Arc::new(bundle))
+            .map_err(|_| LaunchError::Runtime)
+    }
+    pub(crate) async fn selected_provider_revision(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        material: &MaterialProvider,
+    ) -> Result<i64> {
+        let revision: i64 =
+            sqlx::query_scalar("SELECT revision FROM providers WHERE id=? AND archived_at IS NULL")
+                .bind(&material.provider_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(|_| LaunchError::Provider)?
+                .ok_or(LaunchError::Provider)?;
+        let (_, secret) = self.selected_credential(tx, material, revision).await?;
+        drop(secret);
+        Ok(revision)
+    }
     async fn selected_credential(
         &self,
         tx: &mut Transaction<'_, Sqlite>,
@@ -770,16 +793,17 @@ mod tests {
             bridge.revoke().await.unwrap();
         }
         assert_eq!(stopped, ShutdownProof::Stopped);
-        assert_eq!(
-            result.unwrap(),
-            crate::pi_rpc::PromptResult::Completed(
-                if unavailable {
-                    "ATM_BRIDGE_UNAVAILABLE_OK"
-                } else {
-                    "ATM_BRIDGE_OK"
-                }
-                .into()
-            )
-        );
+        let crate::pi_rpc::PromptResult::Completed(text) = result.unwrap() else {
+            panic!("fixture did not complete");
+        };
+        if unavailable {
+            assert_eq!(text, "ATM_BRIDGE_UNAVAILABLE_OK");
+        } else {
+            // Synthetic Goal format is exercised but never persisted or approved.
+            let goal: atm_application::goals::Goal = serde_json::from_str(&text).unwrap();
+            assert_eq!(goal.objective, "ATM_BRIDGE_FIXTURE_ONLY");
+            assert_eq!(goal.scope[0].allowed_prefixes, vec!["src"]);
+            assert!(goal.acceptance_criteria[0].required);
+        }
     }
 }

@@ -33,11 +33,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut port = 0u16;
     let mut skill_command = None;
     let mut dev_fake_goals = false;
+    let mut pi_runtime = None;
+    let mut pi_node = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--data-dir" => data = Some(PathBuf::from(args.next().ok_or("missing data dir")?)),
             "--web-dir" => web = Some(PathBuf::from(args.next().ok_or("missing web dir")?)),
             "--dev-fake-goals" => dev_fake_goals = true,
+            "--pi-runtime" => {
+                pi_runtime = Some(PathBuf::from(args.next().ok_or("missing Pi runtime dir")?))
+            }
+            "--pi-node" => {
+                pi_node = Some(PathBuf::from(args.next().ok_or("missing Pi Node path")?))
+            }
             "--port" => port = args.next().ok_or("missing port")?.parse()?,
             "skill" => {
                 let action = args.next().ok_or("missing skill action")?;
@@ -62,7 +70,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
             _ => {
                 return Err(
-                    "usage: atm-server [--data-dir DIR] [--web-dir DIR] [--port PORT] [--dev-fake-goals] | --openapi"
+                    "usage: atm-server [--data-dir DIR] [--web-dir DIR] [--port PORT] [--dev-fake-goals | --pi-runtime DIR --pi-node PATH] | --openapi"
                         .into(),
                 );
             }
@@ -103,6 +111,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         db.close().await;
         return Ok(());
     }
+    match (pi_runtime, pi_node, dev_fake_goals) {
+        (Some(runtime), Some(node), false) => db.configure_pi_runtime(&node, &runtime).await?,
+        (None, None, _) => {}
+        _ => {
+            return Err("Specify both --pi-runtime and --pi-node, without --dev-fake-goals".into());
+        }
+    }
     let listener =
         tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await?;
     let addr = listener.local_addr()?;
@@ -122,6 +137,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await?;
+    if !db
+        .drain_pi_goal_jobs(std::time::Duration::from_secs(30))
+        .await
+        .unwrap_or(false)
+    {
+        eprintln!(
+            "Some read-only runtime jobs have no confirmed stop; restart recovery will retain their fences."
+        );
+    }
     db.close().await;
     Ok(())
 }

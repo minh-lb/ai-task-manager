@@ -1929,3 +1929,118 @@ async fn real_goal_cancel_request_and_restart_retain_process_proof() {
     assert_eq!(row, ("INTERRUPTED".into(), 1));
     reopened.close().await;
 }
+
+#[tokio::test]
+async fn configured_real_goal_job_never_uses_fixture_or_ambient_provider() {
+    use atm_application::settings::CredentialInput;
+    use atm_infrastructure::catalog::CatalogError;
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new().await;
+    let task =
+        f.db.create_task(
+            TaskCreate {
+                title: "Real goal runtime test".into(),
+                instructions: "Plan only".into(),
+                project_id: f.project.clone(),
+                repository_ids: vec![f.repos[0].clone()],
+                execution: ExecutionSelection::SingleAgent {
+                    agent_version_id: f.agent.clone(),
+                },
+                priority: Priority::Normal,
+                start_mode: StartMode::Manual,
+            },
+            "real-goal-test",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.db.start_goal_job(&task.id, task.revision, None, None, "no-runtime", false)
+            .await,
+        Err(CatalogError::RuntimeUnavailable)
+    ));
+    // Test-only inert executable/package. It implements version probing and
+    // exits without inference, even if Unix socket binding is available on CI.
+    let runtime = f.temp.path().join("test-runtime");
+    let pkg = runtime.join("node_modules/@earendil-works/pi-coding-agent");
+    std::fs::create_dir_all(pkg.join("dist/bundle")).unwrap();
+    std::fs::write(pkg.join("package.json"),r#"{"name":"@earendil-works/pi-coding-agent","version":"1.12.0","bin":{"pi":"dist/bundle/cli.js"}}"#).unwrap();
+    std::fs::write(pkg.join("dist/bundle/cli.js"), "// inert fixture").unwrap();
+    std::fs::write(runtime.join("bridge.ts"), "// inert fixture").unwrap();
+    let node = runtime.join("node");
+    std::fs::write(
+        &node,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then printf 'v24.24.0\n'; else exit 42; fi
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+    f.db.configure_pi_runtime(&node, &runtime).await.unwrap();
+    assert!(matches!(
+        f.db.start_goal_job(&task.id, task.revision, None, None, "no-credential", false)
+            .await,
+        Err(CatalogError::RuntimeUnavailable)
+    ));
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs")
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(before, 0);
+    let provider: (String, i64) = sqlx::query_as("SELECT id,revision FROM providers LIMIT 1")
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    f.db.set_provider_credential(
+        &provider.0,
+        CredentialInput {
+            revision: provider.1,
+            credential: "fixture-not-a-secret".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let job =
+        f.db.start_goal_job(
+            &task.id,
+            task.revision,
+            None,
+            None,
+            "real-runtime-failure",
+            false,
+        )
+        .await
+        .unwrap();
+    let replay =
+        f.db.start_goal_job(
+            &task.id,
+            task.revision,
+            None,
+            None,
+            "real-runtime-failure",
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(job.id, replay.id);
+    let mut terminal = None;
+    for _ in 0..400 {
+        let value = f.db.get_goal_job(&job.id).await.unwrap();
+        if !matches!(value.status.as_str(), "QUEUED" | "RUNNING") {
+            terminal = Some(value);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let terminal = terminal.expect("inert test job should finish");
+    assert!(matches!(terminal.status.as_str(), "FAILED" | "INTERRUPTED"));
+    let kind: String = sqlx::query_scalar("SELECT runtime_kind FROM jobs WHERE id=?")
+        .bind(&job.id)
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(kind, "pi");
+    let current = f.db.get_task(&task.id).await.unwrap().item;
+    assert!(current.current_goal.is_none());
+    let secrets_in_job:i64=sqlx::query_scalar("SELECT count(*) FROM jobs WHERE request_json LIKE '%fixture-not-a-secret%' OR result_json LIKE '%fixture-not-a-secret%' OR error_code LIKE '%fixture-not-a-secret%'").fetch_one(f.db.pool()).await.unwrap();
+    assert_eq!(secrets_in_job, 0);
+}

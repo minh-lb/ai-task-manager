@@ -40,7 +40,10 @@ class Provider(BaseHTTPRequestHandler):
                     else:
                         assert "fixture" in contents and "sha256" in contents
                     seen.append("result")
-                    chunks = [({"role":"assistant","content":"ATM_BRIDGE_UNAVAILABLE_OK" if UNAVAILABLE else "ATM_BRIDGE_OK"},None),({},"stop")]
+                    # Actual pinned Pi transport returns a strict structured
+                    # Goal-shaped synthetic response, not real provider evidence.
+                    goal = {"objective":"ATM_BRIDGE_FIXTURE_ONLY","scope":[{"repositoryId":"00000000-0000-4000-8000-000000000001","allowedPrefixes":["src"]}],"acceptanceCriteria":[{"id":"manual","description":"synthetic review","expected":"fixture","method":"manual","required":True,"checkIds":[]}],"constraints":["Development fixture only"],"assumptions":[],"questions":[]}
+                    chunks = [({"role":"assistant","content":"ATM_BRIDGE_UNAVAILABLE_OK" if UNAVAILABLE else json.dumps(goal,separators=(",",":"))},None),({},"stop")]
                 else:
                     seen.append("tool")
                     args = json.dumps({"repo":"00000000-0000-4000-8000-000000000001","path":"src/file"})

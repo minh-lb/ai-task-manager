@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{Row, Sqlite, Transaction};
 type Result<T> = std::result::Result<T, CatalogError>;
+#[path = "goal_runtime.rs"]
+mod runtime;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -23,6 +25,10 @@ struct Proposal {
     base_goal_id: Option<String>,
     material: MaterialContext,
     feedback: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prior_goal: Option<Goal>,
 }
 pub(crate) async fn version(
     tx: &mut Transaction<'_, Sqlite>,
@@ -248,9 +254,16 @@ impl Database {
         let t = task_tx(&mut read, id).await?;
         check_draft(&t, revision, base)?;
         read.commit().await?;
-        if !fixture {
-            return Err(CatalogError::RuntimeUnavailable);
-        }
+        let runtime = if fixture {
+            None
+        } else {
+            Some(
+                self.pi_runtime
+                    .get()
+                    .cloned()
+                    .ok_or(CatalogError::RuntimeUnavailable)?,
+            )
+        };
         let (t, material) = match self.resolve_goal_material(id).await {
             Ok(resolved) => resolved,
             Err(error) => {
@@ -289,6 +302,23 @@ impl Database {
             return Err(CatalogError::Invalid);
         }
         let timeout = std::time::Duration::from_secs(general.generation_timeout_seconds as u64);
+        let grace = std::time::Duration::from_secs(general.cancel_grace_seconds as u64);
+        let provider_revision = if fixture {
+            None
+        } else {
+            let provider = crate::readonly_git::selected_goal_provider(&material)
+                .map_err(|_| CatalogError::RuntimeUnavailable)?;
+            Some(
+                self.selected_provider_revision(&mut tx, &provider)
+                    .await
+                    .map_err(|_| CatalogError::RuntimeUnavailable)?,
+            )
+        };
+        let prior_goal = if let Some(number) = base {
+            Some(version(&mut tx, id, number).await?.envelope.goal)
+        } else {
+            None
+        };
         let jid = catalog::id();
         let now = catalog::now();
         let req = Proposal {
@@ -296,8 +326,10 @@ impl Database {
             base_goal_id: t.current_goal.map(|g| g.id),
             material,
             feedback: feedback.or(t.scope_feedback),
+            provider_revision,
+            prior_goal,
         };
-        sqlx::query("INSERT INTO jobs(id,task_id,kind,status,request_json,created_at,updated_at) VALUES(?,?,?,'QUEUED',?,?,?)").bind(&jid).bind(id).bind(if base.is_none(){"goal_generate"}else{"goal_revise"}).bind(serde_json::to_string(&req)?).bind(&now).bind(&now).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO jobs(id,task_id,kind,status,request_json,created_at,updated_at,runtime_kind) VALUES(?,?,?,'QUEUED',?,?,?,?)").bind(&jid).bind(id).bind(if base.is_none(){"goal_generate"}else{"goal_revise"}).bind(serde_json::to_string(&req)?).bind(&now).bind(&now).bind(if fixture{"fixture"}else{"pi"}).execute(&mut *tx).await?;
         sqlx::query(
             "UPDATE tasks SET status='GENERATING_GOAL',revision=revision+1,updated_at=? WHERE id=?",
         )
@@ -323,6 +355,10 @@ impl Database {
             let Ok(_slot) = db.goal_slots.acquire().await else {
                 return;
             };
+            if let Some(runtime) = runtime {
+                db.run_pi_goal_job(&jid, req, runtime, timeout, grace).await;
+                return;
+            }
             let outcome = tokio::select! {
                 r=db.finish_fixture_job(&jid,req)=>r.map_err(|_|"PROPOSAL_FAILED"),
                 _=db.goal_job_cancelled(&jid)=>Ok(()),

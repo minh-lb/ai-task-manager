@@ -64,6 +64,14 @@ impl CommittedSnapshot {
         session_id: &str,
         selections: Vec<ReadSelection>,
     ) -> Result<Self> {
+        Self::create_inner(data_root, session_id, selections, None).await
+    }
+    async fn create_inner(
+        data_root: &Path,
+        session_id: &str,
+        selections: Vec<ReadSelection>,
+        guard: Option<(&crate::Database, &str, tokio::time::Instant)>,
+    ) -> Result<Self> {
         if !broker::valid_id(session_id) || selections.is_empty() || selections.len() > 64 {
             return Err(BrokerError::ScopeDenied);
         }
@@ -74,6 +82,13 @@ impl CommittedSnapshot {
         let mut trees = BTreeMap::new();
         let mut budget = Budget::default();
         for selection in selections {
+            if let Some((db, job, deadline)) = guard
+                && (tokio::time::Instant::now() >= deadline
+                    || db.goal_read_context(job).await.is_err())
+            {
+                root.rollback().map_err(error)?;
+                return Err(BrokerError::ScopeDenied);
+            }
             if !broker::valid_id(&selection.repo.repository_id)
                 || selection.prefixes.is_empty()
                 || selection.prefixes.len() > 100
@@ -108,6 +123,12 @@ impl CommittedSnapshot {
                     prefixes: selection.prefixes,
                 },
             );
+        }
+        if let Some((db, job, deadline)) = guard
+            && (tokio::time::Instant::now() >= deadline || db.goal_read_context(job).await.is_err())
+        {
+            root.rollback().map_err(error)?;
+            return Err(BrokerError::ScopeDenied);
         }
         root.check().map_err(error)?;
         Ok(Self { root, trees })
@@ -227,8 +248,45 @@ pub struct GoalReadBroker {
     provider: atm_application::goals::MaterialProvider,
     snapshot: Option<CommittedSnapshot>,
 }
+pub(crate) fn selected_goal_provider(
+    material: &atm_application::goals::MaterialContext,
+) -> Result<atm_application::goals::MaterialProvider> {
+    let selected = material
+        .execution
+        .steps
+        .iter()
+        .find(|s| s.kind == atm_application::definitions::StepKind::Agent)
+        .and_then(|s| s.agent_version_id.as_ref())
+        .and_then(|id| {
+            material
+                .execution
+                .agents
+                .iter()
+                .find(|a| &a.agent_version_id == id)
+        })
+        .ok_or(BrokerError::ScopeDenied)?;
+    material
+        .policies
+        .providers
+        .iter()
+        .find(|p| p.provider_id == selected.provider_id && p.model == selected.model)
+        .cloned()
+        .ok_or(BrokerError::ScopeDenied)
+}
 impl GoalReadBroker {
     pub async fn open(db: &crate::Database, job_id: &str) -> Result<Self> {
+        Self::open_until(
+            db,
+            job_id,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(7200),
+        )
+        .await
+    }
+    pub(crate) async fn open_until(
+        db: &crate::Database,
+        job_id: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<Self> {
         if !broker::valid_id(job_id)
             || workspace_git::workspace_key(&db.data_root).ok().as_deref()
                 != Some(&db.data_root_key)
@@ -239,27 +297,7 @@ impl GoalReadBroker {
             .goal_read_context(job_id)
             .await
             .map_err(BrokerError::from)?;
-        let selected = material
-            .execution
-            .steps
-            .iter()
-            .find(|s| s.kind == atm_application::definitions::StepKind::Agent)
-            .and_then(|s| s.agent_version_id.as_ref())
-            .and_then(|id| {
-                material
-                    .execution
-                    .agents
-                    .iter()
-                    .find(|a| &a.agent_version_id == id)
-            })
-            .ok_or(BrokerError::ScopeDenied)?;
-        let provider = material
-            .policies
-            .providers
-            .iter()
-            .find(|p| p.provider_id == selected.provider_id && p.model == selected.model)
-            .cloned()
-            .ok_or(BrokerError::ScopeDenied)?;
+        let provider = selected_goal_provider(&material)?;
         // Before approval only the explicitly selected repos may be read, from
         // pinned commits. Scope suggestions are not yet writer authorization.
         let selections = material
@@ -270,7 +308,13 @@ impl GoalReadBroker {
                 prefixes: vec![".".into()],
             })
             .collect();
-        let snapshot = CommittedSnapshot::create(&db.data_root, job_id, selections).await?;
+        let snapshot = CommittedSnapshot::create_inner(
+            &db.data_root,
+            job_id,
+            selections,
+            Some((db, job_id, deadline)),
+        )
+        .await?;
         let b = Self {
             db: db.clone(),
             job_id: job_id.into(),
