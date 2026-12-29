@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/domain", "crates/application", "crates/infrastructure", "crates/server"]
+exclude = ["spikes/m0"]
 
 [workspace.package]
 version = "0.1.0"
