@@ -305,6 +305,7 @@ CREATE TABLE sandbox_jobs (
   stopped_confirmed INTEGER NOT NULL DEFAULT 0 CHECK(stopped_confirmed IN (0,1)),
   exit_code INTEGER, error_code TEXT, stdout_hash TEXT, stderr_hash TEXT, stdout_bytes INTEGER, stderr_bytes INTEGER,
   truncated INTEGER NOT NULL DEFAULT 0 CHECK(truncated IN (0,1)),
+  cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0,1)),
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT,
   FOREIGN KEY(execution_id,claim_token) REFERENCES executions(id,claim_token),
   FOREIGN KEY(execution_id,goal_hash) REFERENCES executions(id,goal_hash),
@@ -322,3 +323,10 @@ BEGIN SELECT RAISE(ABORT,'sandbox snapshot is immutable'); END;
 CREATE TRIGGER sandbox_container_immutable BEFORE UPDATE OF container_id ON sandbox_jobs
 WHEN OLD.container_id IS NOT NULL AND NEW.container_id IS NOT OLD.container_id
 BEGIN SELECT RAISE(ABORT,'sandbox container is immutable'); END;
+
+CREATE TRIGGER sandbox_job_no_reactivation BEFORE UPDATE OF status ON sandbox_jobs
+WHEN OLD.status IN ('FINISHED','FAILED','INTERRUPTED') AND NEW.status IN ('PREPARING','SNAPSHOT_READY','CREATING','CREATED','RUNNING')
+BEGIN SELECT RAISE(ABORT,'terminal sandbox job cannot be reactivated'); END;
+CREATE TRIGGER sandbox_cancel_monotonic BEFORE UPDATE OF cancel_requested ON sandbox_jobs
+WHEN OLD.cancel_requested=1 AND NEW.cancel_requested=0
+BEGIN SELECT RAISE(ABORT,'sandbox cancellation cannot be revoked'); END;

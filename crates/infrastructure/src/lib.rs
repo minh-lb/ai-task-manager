@@ -259,6 +259,7 @@ pub mod tasks;
 
 pub mod broker;
 mod broker_fs;
+pub mod docker_check;
 pub mod goal_material;
 pub mod goal_versions;
 pub mod sandbox;

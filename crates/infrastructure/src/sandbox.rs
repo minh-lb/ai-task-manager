@@ -162,6 +162,12 @@ impl Database {
         if current.goal_hash != auth.goal_hash || path != expected_path {
             return Err(BrokerError::ScopeDenied);
         }
+        let cancelled:i64=sqlx::query_scalar("SELECT cancel_requested FROM sandbox_jobs WHERE id=? AND claim_token=? AND status='PREPARING'").bind(&id).bind(claim).fetch_one(&mut *tx).await?;
+        if cancelled != 0 {
+            sqlx::query("UPDATE sandbox_jobs SET status='FAILED',stopped_confirmed=1,error_code='CANCELLED',finished_at=?,updated_at=? WHERE id=? AND status='PREPARING'").bind(catalog::now()).bind(catalog::now()).bind(&id).execute(&mut *tx).await?;
+            tx.commit().await?;
+            return Err(BrokerError::Conflict);
+        }
         let n=sqlx::query("UPDATE sandbox_jobs SET status='SNAPSHOT_READY',snapshot_digest=?,snapshot_key=?,updated_at=? WHERE id=? AND claim_token=? AND status='PREPARING'").bind(&digest).bind(&key).bind(catalog::now()).bind(&id).bind(claim).execute(&mut *tx).await?.rows_affected();
         if n != 1 {
             return Err(BrokerError::ScopeDenied);

@@ -71,6 +71,11 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: spikes/m0
         run: python3 smoke_sandbox.py
+      - name: Verify production approved-check Docker broker
+        if: runner.os == 'Linux'
+        env:
+          ATM_TEST_DOCKER: '1'
+        run: cargo test --locked -p atm-infrastructure --test scheduler docker_production_ -- --nocapture
   web-and-e2e:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

@@ -1405,3 +1405,275 @@ async fn check_snapshot_only_approved_scope_and_exact_command_and_restart() {
     );
     assert_eq!(count(&db, "SELECT count(*) FROM repo_locks").await, 2);
 }
+
+#[tokio::test]
+async fn docker_missing_or_prestart_cancel_never_runs_host_command() {
+    let f = Fixture::new().await;
+    let (c, step, check, _) = check_fixture(&f, "echo forbidden > ok", 10).await;
+    let p =
+        f.db.prepare_approved_check(&c.id, &c.claim_token, &step, &check)
+            .await
+            .unwrap();
+    let id = p.id.clone();
+    let docker_exists = Command::new("docker")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !cfg!(target_os = "linux") || !docker_exists {
+        let r = f.db.run_prepared_check(p).await.unwrap();
+        assert_eq!(r.error_code.as_deref(), Some("SANDBOX_UNAVAILABLE"));
+        assert!(!r.passed && r.stopped_confirmed && r.exit_code.is_none());
+    } else {
+        // Ordinary native tests do not execute containers. Prove cancellation before any create.
+        assert!(
+            f.db.request_cancel_sandbox_job(&c.id, &c.claim_token, &p.id)
+                .await
+                .unwrap()
+        );
+        assert!(f.db.run_prepared_check(p).await.is_err());
+    }
+    let container: Option<String> =
+        sqlx::query_scalar("SELECT container_id FROM sandbox_jobs WHERE id=?")
+            .bind(id)
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+    assert!(container.is_none());
+    for repo in &c.repositories {
+        assert_eq!(
+            std::fs::read(repo.workspace_path.join("src/ok")).unwrap(),
+            b"visible"
+        );
+    }
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+}
+
+#[tokio::test]
+async fn docker_production_approved_check_boundary() {
+    if std::env::var_os("ATM_TEST_DOCKER").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    assert_eq!(
+        std::env::consts::OS,
+        "linux",
+        "actual Docker verification is Linux only"
+    );
+    let f = Fixture::new().await;
+    let script = r#"set -eu
+test "$(id -u)" != 0
+test "$(cat ok)" = visible
+test ! -e ../src2
+test ! -e ../.git
+test ! -e /var/run/docker.sock
+test "$(ls /sys/class/net)" = lo
+if wget -q -T 2 -O - http://192.0.2.1/; then exit 23; fi
+test "$(grep '^CapEff:' /proc/self/status | awk '{print $2}')" = 0000000000000000
+test "$(grep '^NoNewPrivs:' /proc/self/status | awk '{print $2}')" = 1
+if (echo changed > ok) 2>/dev/null; then exit 21; fi
+if (echo changed > /etc/atm-test) 2>/dev/null; then exit 22; fi
+echo CHECK_OK"#;
+    let (c, step, check, _) = check_fixture(&f, script, 20).await;
+    let p =
+        f.db.prepare_approved_check(&c.id, &c.claim_token, &step, &check)
+            .await
+            .unwrap();
+    let dir = p.snapshot_path.parent().unwrap().to_owned();
+    let id = p.id.clone();
+    let r = f.db.run_prepared_check(p).await.unwrap();
+    assert!(r.passed && r.stopped_confirmed, "{r:?}");
+    assert_eq!(r.exit_code, Some(0));
+    let output = std::fs::read(dir.join("stdout.bin")).unwrap();
+    assert!(String::from_utf8_lossy(&output).contains("CHECK_OK"));
+    assert_eq!(
+        r.stdout_hash,
+        Some(atm_application::definitions::text_hash(&output))
+    );
+    assert_eq!(
+        r.stderr_hash,
+        Some(atm_application::definitions::text_hash(
+            &std::fs::read(dir.join("stderr.bin")).unwrap()
+        ))
+    );
+    let container: String = sqlx::query_scalar("SELECT container_id FROM sandbox_jobs WHERE id=?")
+        .bind(id)
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    assert!(
+        !Command::new("docker")
+            .args([
+                "--host=unix:///var/run/docker.sock",
+                "container",
+                "inspect",
+                &container
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    for repo in &c.repositories {
+        assert_eq!(
+            std::fs::read(repo.workspace_path.join("src/ok")).unwrap(),
+            b"visible"
+        )
+    }
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+}
+#[tokio::test]
+async fn docker_production_timeout_and_cancel_stop_owned_descendants() {
+    if std::env::var_os("ATM_TEST_DOCKER").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    for cancel in [false, true] {
+        let f = Fixture::new().await;
+        let (c, step, check, _) = check_fixture(
+            &f,
+            "sleep 600 & echo DESCENDANT_READY; wait",
+            if cancel { 30 } else { 5 },
+        )
+        .await;
+        let p =
+            f.db.prepare_approved_check(&c.id, &c.claim_token, &step, &check)
+                .await
+                .unwrap();
+        let job_dir = p.snapshot_path.parent().unwrap().to_owned();
+        let id = p.id.clone();
+        let db = f.db.clone();
+        let worker = tokio::spawn(async move { db.run_prepared_check(p).await });
+        if cancel {
+            let mut running = false;
+            for _ in 0..150 {
+                let row: (String, Option<String>) =
+                    sqlx::query_as("SELECT status,container_id FROM sandbox_jobs WHERE id=?")
+                        .bind(&id)
+                        .fetch_one(f.db.pool())
+                        .await
+                        .unwrap();
+                assert!(
+                    matches!(
+                        row.0.as_str(),
+                        "SNAPSHOT_READY" | "CREATING" | "CREATED" | "RUNNING"
+                    ),
+                    "{row:?}"
+                );
+                if row.0 == "RUNNING"
+                    && let Some(cid) = row.1
+                {
+                    let output = Command::new("docker")
+                        .args([
+                            "--host=unix:///var/run/docker.sock",
+                            "container",
+                            "inspect",
+                            "--format",
+                            "{{.State.Running}}",
+                            &cid,
+                        ])
+                        .output()
+                        .unwrap();
+                    if output.status.success()
+                        && String::from_utf8_lossy(&output.stdout).trim() == "true"
+                    {
+                        running = true;
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert!(running, "container never entered running state");
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            assert!(
+                f.db.request_cancel_sandbox_job(&c.id, &c.claim_token, &id)
+                    .await
+                    .unwrap()
+            );
+        }
+        let r = tokio::time::timeout(std::time::Duration::from_secs(90), worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!r.passed && r.stopped_confirmed, "{r:?}");
+        assert_eq!(
+            r.error_code.as_deref(),
+            Some(if cancel { "CANCELLED" } else { "CHECK_TIMEOUT" })
+        );
+        let row: (String, i64) =
+            sqlx::query_as("SELECT container_id,stopped_confirmed FROM sandbox_jobs WHERE id=?")
+                .bind(&id)
+                .fetch_one(f.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(row.1, 1);
+        let log = std::fs::read(job_dir.join("stdout.bin")).unwrap();
+        assert!(
+            String::from_utf8_lossy(&log).contains("DESCENDANT_READY"),
+            "actual descendant never started: {r:?}"
+        );
+
+        assert!(
+            !Command::new("docker")
+                .args([
+                    "--host=unix:///var/run/docker.sock",
+                    "container",
+                    "inspect",
+                    &row.0
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+    }
+}
+
+#[tokio::test]
+async fn docker_prestart_cancel_and_mutable_command_denied() {
+    let f = Fixture::new().await;
+    let (c, step, check, _) = check_fixture(&f, "true", 10).await;
+    let mut p =
+        f.db.prepare_approved_check(&c.id, &c.claim_token, &step, &check)
+            .await
+            .unwrap();
+    let id = p.id.clone();
+    p.spec.argv = vec!["sh".into(), "-c".into(), "echo BAD > ok".into()];
+    assert!(f.db.run_prepared_check(p).await.is_err());
+    assert_eq!(count(&f.db,"SELECT count(*) FROM sandbox_jobs WHERE status='SNAPSHOT_READY' AND container_id IS NULL").await,1);
+    assert!(
+        f.db.request_cancel_sandbox_job(&c.id, &c.claim_token, &id)
+            .await
+            .unwrap()
+    );
+    let row: (String, i64, Option<String>) =
+        sqlx::query_as("SELECT status,stopped_confirmed,container_id FROM sandbox_jobs WHERE id=?")
+            .bind(id)
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(row, ("FAILED".into(), 1, None));
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+}
+
+#[tokio::test]
+async fn docker_production_nonzero_exit_is_not_pass() {
+    if std::env::var_os("ATM_TEST_DOCKER").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    let f = Fixture::new().await;
+    let (c, step, check, _) = check_fixture(&f, "echo FAILURE_FIXTURE >&2; exit 7", 10).await;
+    let p =
+        f.db.prepare_approved_check(&c.id, &c.claim_token, &step, &check)
+            .await
+            .unwrap();
+    let dir = p.snapshot_path.parent().unwrap().to_owned();
+    let r = f.db.run_prepared_check(p).await.unwrap();
+    assert!(!r.passed && r.stopped_confirmed, "{r:?}");
+    assert_eq!(r.status, "FINISHED");
+    assert_eq!(r.exit_code, Some(7));
+    assert!(
+        String::from_utf8_lossy(&std::fs::read(dir.join("stderr.bin")).unwrap())
+            .contains("FAILURE_FIXTURE")
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+}
