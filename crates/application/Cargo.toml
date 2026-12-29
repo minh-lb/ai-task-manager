@@ -1,0 +1,10 @@
+[package]
+name = "atm-application"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+atm-domain = { path = "../domain" }
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/domain", "crates/application", "crates/infrastructure", "crates/server"]
+exclude = ["spikes/m0"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+axum = "0.8.8"
+tokio = { version = "1.49", features = ["macros","rt-multi-thread","net","signal","time"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio","sqlite","migrate","macros"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+uuid = { version = "1.20", features = ["v4","serde"] }
+thiserror = "2.0"
+chrono = { version = "0.4", default-features = false, features = ["clock","serde"] }
+utoipa = { version = "5.4", features = ["uuid","chrono"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["fs","set-header"] }
+tempfile = "3.24"
+fs2 = "0.4.3"
+libc = "0.2"
+subtle = "2.6"

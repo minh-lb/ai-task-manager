@@ -1,0 +1,23 @@
+{
+  "name": "ai-task-manager",
+  "private": true,
+  "version": "0.1.0",
+  "engines": {
+    "node": "24.24.0"
+  },
+  "workspaces": [
+    "apps/web"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace @atm/web && node scripts/static-csp.mjs",
+    "typecheck": "npm run typecheck --workspace @atm/web",
+    "lint": "npm run lint --workspace @atm/web",
+    "test": "node --test poc/tests/goal-workflow.test.cjs",
+    "generate:api": "openapi-typescript docs/contracts/openapi.json -o apps/web/src/lib/api.generated.ts",
+    "test:e2e": "node --test apps/web/tests/e2e/*.test.mjs"
+  },
+  "devDependencies": {
+    "openapi-typescript": "7.10.1",
+    "playwright": "1.66.1"
+  }
+}
