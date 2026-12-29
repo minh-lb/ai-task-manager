@@ -26,6 +26,7 @@ dependencies = [
  "serde_json",
  "serde_json_canonicalizer",
  "sha2",
+ "unicode-normalization",
  "utoipa",
  "zeroize",
 ]
@@ -69,6 +70,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "sqlx",
  "subtle",
  "tempfile",
  "tokio",

@@ -50,6 +50,27 @@ impl From<CatalogError> for ApiError {
                 "IDEMPOTENCY_CONFLICT",
                 "Idempotency key was used with different input",
             ),
+            CatalogError::GoalStale => (StatusCode::CONFLICT, "GOAL_STALE", "Refresh current Goal"),
+            CatalogError::MaterialChanged => (
+                StatusCode::CONFLICT,
+                "MATERIAL_CHANGED",
+                "Approved repository or execution material changed",
+            ),
+            CatalogError::RuntimeUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "RUNTIME_UNAVAILABLE",
+                "Goal runtime is not enabled",
+            ),
+            CatalogError::ApprovalRequired => (
+                StatusCode::CONFLICT,
+                "GOAL_APPROVAL_REQUIRED",
+                "An effective operator-approved Goal is required",
+            ),
+            CatalogError::JobLimit => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "LIMIT_EXCEEDED",
+                "Read-only job limit reached",
+            ),
             _ => return Self::unavailable(),
         };
         Self::new(status, code, message)
