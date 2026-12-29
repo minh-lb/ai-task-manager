@@ -27,6 +27,7 @@ async fn git(root: &Path, args: &[&str]) -> Result<String, InvalidRepository> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
@@ -54,14 +55,8 @@ async fn git(root: &Path, args: &[&str]) -> Result<String, InvalidRepository> {
     }
     Ok(output.to_owned())
 }
-pub async fn inspect(path: &str, branch: &str) -> Result<GitIdentity, InvalidRepository> {
-    if path.len() > 4096
-        || path.chars().any(char::is_control)
-        || !Path::new(path).is_absolute()
-        || branch.is_empty()
-        || branch.len() > 255
-        || branch.chars().any(char::is_control)
-    {
+async fn inspect_root(path: &str) -> Result<(PathBuf, String), InvalidRepository> {
+    if path.len() > 4096 || path.chars().any(char::is_control) || !Path::new(path).is_absolute() {
         return Err(InvalidRepository);
     }
     let root = Path::new(path)
@@ -102,10 +97,18 @@ pub async fn inspect(path: &str, branch: &str) -> Result<GitIdentity, InvalidRep
     {
         return Err(InvalidRepository);
     }
-    let reference = format!("refs/heads/{branch}");
-    git(&root, &["check-ref-format", &reference]).await?;
-    let base_commit = git(
-        &root,
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = common.metadata().map_err(|_| InvalidRepository)?;
+        Ok((root, format!("{}:{}", m.dev(), m.ino())))
+    }
+    #[cfg(not(unix))]
+    Err(InvalidRepository)
+}
+async fn resolve_commit(root: &Path, reference: &str) -> Result<String, InvalidRepository> {
+    let base = git(
+        root,
         &[
             "rev-parse",
             "--verify",
@@ -114,24 +117,50 @@ pub async fn inspect(path: &str, branch: &str) -> Result<GitIdentity, InvalidRep
         ],
     )
     .await?;
-    if base_commit.is_empty() || !base_commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !matches!(base.len(), 40 | 64) || !base.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(InvalidRepository);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let m = common.metadata().map_err(|_| InvalidRepository)?;
-        Ok(GitIdentity {
-            root: root
-                .into_os_string()
-                .into_string()
-                .map_err(|_| InvalidRepository)?,
-            common_dir_key: format!("{}:{}", m.dev(), m.ino()),
-            base_commit,
-        })
+    Ok(base)
+}
+pub async fn inspect(path: &str, branch: &str) -> Result<GitIdentity, InvalidRepository> {
+    if branch.is_empty() || branch.len() > 255 || branch.chars().any(char::is_control) {
+        return Err(InvalidRepository);
     }
-    #[cfg(not(unix))]
-    Err(InvalidRepository)
+    let (root, common_dir_key) = inspect_root(path).await?;
+    let reference = format!("refs/heads/{branch}");
+    git(&root, &["check-ref-format", &reference]).await?;
+    let base_commit = resolve_commit(&root, &reference).await?;
+    Ok(GitIdentity {
+        root: root
+            .into_os_string()
+            .into_string()
+            .map_err(|_| InvalidRepository)?,
+        common_dir_key,
+        base_commit,
+    })
+}
+/// After a fenced claim, resolve only the pinned object; branch movement cannot alter the snapshot.
+pub async fn inspect_pinned(path: &str, commit: &str) -> Result<GitIdentity, InvalidRepository> {
+    if !matches!(commit.len(), 40 | 64)
+        || !commit
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(InvalidRepository);
+    }
+    let (root, common_dir_key) = inspect_root(path).await?;
+    let base_commit = resolve_commit(&root, commit).await?;
+    if base_commit != commit {
+        return Err(InvalidRepository);
+    }
+    Ok(GitIdentity {
+        root: root
+            .into_os_string()
+            .into_string()
+            .map_err(|_| InvalidRepository)?,
+        common_dir_key,
+        base_commit,
+    })
 }
 
 /// Validate explicit prefixes against the committed tree, not dirty working files.

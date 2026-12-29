@@ -93,6 +93,8 @@ pub enum DbError {
     Migration(#[from] sqlx::migrate::MigrateError),
     #[error("data directory unavailable")]
     Io(#[from] io::Error),
+    #[error("Execution recovery failed")]
+    ExecutionRecovery,
     #[error("Goal job recovery failed")]
     GoalRecovery,
     #[error("invalid event cursor or limit")]
@@ -104,6 +106,9 @@ pub enum DbError {
 pub struct Database {
     pool: SqlitePool,
     secrets: secrets::SecretStore,
+    data_root: PathBuf,
+    data_root_key: String,
+    tool_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
     goal_slots: std::sync::Arc<tokio::sync::Semaphore>,
 }
 impl Database {
@@ -127,6 +132,14 @@ impl Database {
         let db = Self {
             pool,
             secrets,
+            data_root: dir.canonicalize()?,
+            data_root_key: workspace_git::workspace_key(&dir.canonicalize()?).map_err(|_| {
+                DbError::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unsafe data root",
+                ))
+            })?,
+            tool_gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             goal_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
         };
         db.initialize_settings().await?;
@@ -135,6 +148,12 @@ impl Database {
         db.reconcile_goal_jobs()
             .await
             .map_err(|_| DbError::GoalRecovery)?;
+        db.interrupt_uncertain_executions()
+            .await
+            .map_err(|_| DbError::ExecutionRecovery)?;
+        db.interrupt_sandbox_jobs()
+            .await
+            .map_err(|_| DbError::ExecutionRecovery)?;
         Ok(db)
     }
     pub fn pool(&self) -> &SqlitePool {
@@ -238,5 +257,12 @@ pub mod definitions;
 
 pub mod tasks;
 
+pub mod broker;
+mod broker_fs;
+pub mod docker_check;
 pub mod goal_material;
 pub mod goal_versions;
+pub mod sandbox;
+pub mod scheduler;
+pub mod workspace;
+mod workspace_git;

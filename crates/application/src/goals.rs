@@ -159,7 +159,7 @@ pub fn prefix_contains(prefix: &str, path: &str) -> bool {
             .is_some_and(|tail| tail.starts_with('/'))
 }
 /// Conservative alias projection: canonical/compatibility Unicode normalization and case folding.
-fn portable_alias(path: &str) -> String {
+pub fn portable_alias(path: &str) -> String {
     path.nfkc()
         .flat_map(char::to_uppercase)
         .flat_map(char::to_lowercase)
