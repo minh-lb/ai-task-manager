@@ -62,6 +62,39 @@ jobs:
       - name: Exercise real Pi RPC against local fixture
         working-directory: spikes/m0
         run: python3 smoke_rpc.py
+      - name: Verify production Pi transport with the real pinned CLI
+        run: |
+          cargo build --locked -p atm-infrastructure --example pi_rpc_fixture
+          python3 spikes/m0/smoke_rpc.py target/debug/examples/pi_rpc_fixture
+      - name: Install locked production Pi runtime
+        working-directory: runtime/pi
+        run: |
+          # The checked-out directory on hosted runners may be group writable.
+          # Keep the runtime validator strict: stage a private installed bundle.
+          python3 -c 'import os,stat,shutil; print("checkout runtime mode:", oct(stat.S_IMODE(os.stat(".").st_mode))); print("setup-node mode:", oct(stat.S_IMODE(os.stat(shutil.which("node")).st_mode)))'
+          umask 077
+          bundle="$(mktemp -d "$RUNNER_TEMP/atm-pi-runtime.XXXXXX")"
+          install -m 600 package.json package-lock.json bridge.ts "$bundle/"
+          install -m 700 "$(command -v node)" "$bundle/node"
+          npm ci --prefix "$bundle" --no-audit --no-fund
+          # Normalize only the newly installed manager-owned bundle, not the
+          # runner toolcache or any user repository.
+          find "$bundle" -type d -exec chmod go-w {} +
+          find "$bundle" -type f -exec chmod go-w {} +
+          test "$("$bundle/node" "$bundle/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js" --version)" = 1.12.0
+          echo "ATM_TEST_PI_ROOT=$bundle" >> "$GITHUB_ENV"
+          echo "ATM_TEST_PI_NODE=$bundle/node" >> "$GITHUB_ENV"
+      - name: Verify private pinned launcher against local fixture
+        run: python3 runtime/pi/test_launcher.py
+      - name: Verify private Unix endpoint and real Pi bridge
+        env:
+          ATM_TEST_PI_SOCKET: '1'
+        run: |
+          cargo test --locked -p atm-infrastructure --lib pi_bridge::tests::capability_scope_expiry_and_revocation -- --nocapture
+          cargo test --locked -p atm-infrastructure --test scheduler bridge_production_exact_broker_policy_and_revocation -- --nocapture
+          cargo test --locked -p atm-infrastructure --test scheduler goal_bridge_production_requires_live_readonly_job -- --nocapture
+          python3 runtime/pi/test_launcher.py --bridge
+          python3 runtime/pi/test_launcher.py --bridge-unavailable
       - name: Build Next static export and serve via Rust
         working-directory: spikes/m0
         run: |

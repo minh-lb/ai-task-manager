@@ -24,13 +24,13 @@ node --check poc/app.js
 node --test poc/tests/goal-workflow.test.cjs
 ```
 
-The production foundation is implemented at M1; business operations and Agent execution are not yet enabled. See SRS, TDD and Implementation Plan for the full contract. The initial technical spike must validate the pinned Pi RPC version and actual sandbox boundary before enabling real execution.
+The production backend includes the task/Goal approval flow, repository and settings catalog, durable scheduling primitives, scoped Git workspaces, and the Linux approved-check Docker broker. Goal generation can be explicitly enabled with the pinned Pi runtime below. Workflow execution, Chat and the complete UI still require subsequent milestones; this is not a finished release.
 
-Verify the design schema and requirement coverage with `python3 docs/contracts/check_schema.py` and `python3 docs/contracts/check_traceability.py`. The documentation CI runs these and the POC checks; production runtime remains unimplemented.
+Verify the design schema and requirement coverage with `python3 docs/contracts/check_schema.py` and `python3 docs/contracts/check_traceability.py`. GitHub Actions verifies the design, native Rust targets and web browser tests, including the Linux Docker boundary and pinned Pi fixtures.
 
-## Run the production foundation (M1)
+## Run the development backend and UI shell
 
-The production workspace is separate from the static POC. This milestone starts a real local Rust/Axum + SQLite service and Next.js shell; business operations and Agent execution are not enabled yet.
+The production workspace is separate from the static POC. This starts a local Rust/Axum + SQLite service and Next.js shell. The default server does not start Pi or use a provider credential.
 
 Requirements: Rust 1.101.0, Node 24.24.0, npm, Git 2.43+ (see [M0 ADR](docs/adr/0001-m0-runtime.md)).
 
@@ -40,7 +40,7 @@ npm run build
 cargo run --locked -p atm-server -- --web-dir apps/web/out
 ```
 
-Open the one-time loopback URL printed by the server (keep the fragment private). Default data path: XDG data directory / `ai-task-manager` on Linux, `~/Library/Application Support/AI Task Manager` on macOS. Use `--data-dir` with a private directory for development; `--port` optionally fixes the loopback port. Ctrl-C stops the server. No login, remote runner or model call is required for the foundation.
+Open the one-time loopback URL printed by the server (keep the fragment private). Default data path: XDG data directory / `ai-task-manager` on Linux, `~/Library/Application Support/AI Task Manager` on macOS. Use `--data-dir` with a private directory for development; `--port` optionally fixes the loopback port. Ctrl-C stops the server. No login, remote runner or model call is required by default.
 
 ```sh
 cargo fmt --all -- --check
@@ -61,3 +61,19 @@ Generate the live API schema and client types (only implemented routes are adver
 cargo run --locked --quiet -p atm-server -- --openapi > docs/contracts/openapi.json
 npm run generate:api
 ```
+
+## Enable read-only Goal generation (development preview)
+
+The service uses Node 24.24.0 and the separately locked Pi runtime. From the trusted checkout:
+
+```sh
+npm ci --prefix runtime/pi
+cargo run --locked -p atm-server -- \
+  --web-dir apps/web/out \
+  --pi-runtime "$(pwd)/runtime/pi" \
+  --pi-node "$(command -v node)"
+```
+
+Configure an allowed provider, model, API credential and Agent through the authenticated local settings API. Provider credentials are write-only; never put keys in command-line arguments or source code. Without the explicit runtime paths and a configured selected provider, real Goal generation is unavailable. The runtime uses a scoped read-only bridge over private Unix IPC, bound to the exact committed materials. It does not execute Tasks or approve Goals. The explicit development-only `--dev-fake-goals` switch cannot be combined with the real runtime and creates nonapprovable fixture proposals.
+
+Local or hosted synthetic loopback tests verify RPC framing, private launcher and scoped bridge behavior; they are not an authorized real-provider smoke test. Deployment/packaging and the full workflow and Chat paths remain incomplete. Do not treat this preview as release-ready.

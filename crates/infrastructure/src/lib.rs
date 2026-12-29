@@ -110,6 +110,7 @@ pub struct Database {
     data_root_key: String,
     tool_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
     goal_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    pi_runtime: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<pi_launcher::RuntimeBundle>>>,
 }
 impl Database {
     pub async fn open(dir: &Path) -> Result<Self, DbError> {
@@ -141,6 +142,7 @@ impl Database {
             })?,
             tool_gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             goal_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            pi_runtime: std::sync::Arc::new(std::sync::OnceLock::new()),
         };
         db.initialize_settings().await?;
         db.initialize_policies().await?;
@@ -266,3 +268,15 @@ pub mod sandbox;
 pub mod scheduler;
 pub mod workspace;
 mod workspace_git;
+
+pub mod pi_rpc;
+
+pub mod pi_launcher;
+
+pub mod pi_bridge;
+
+pub mod readonly_git;
+
+pub mod process_identity;
+
+pub mod job_runtime;
