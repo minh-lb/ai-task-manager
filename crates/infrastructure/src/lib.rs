@@ -269,6 +269,7 @@ pub mod goal_material;
 pub mod goal_versions;
 pub mod sandbox;
 pub mod scheduler;
+pub mod workflow;
 pub mod workspace;
 mod workspace_git;
 

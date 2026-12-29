@@ -2432,3 +2432,158 @@ async fn chat_bridge_production_live_read_only_job() {
         t.revision
     );
 }
+
+#[tokio::test]
+async fn workflow_plan_requires_provision_and_preserves_final_gate() {
+    use atm_infrastructure::workflow::StepAdvance;
+    let f = Fixture::new().await;
+    let task = f
+        .task(
+            "plan",
+            &f.project,
+            vec![f.repos[0].clone()],
+            Priority::Normal,
+            StartMode::Auto,
+        )
+        .await;
+    let c = f.db.claim_next(chrono::Utc::now()).await.unwrap().unwrap();
+    assert_eq!(c.task_id, task.id);
+    assert!(
+        f.db.initialize_workflow(&c.id, &c.claim_token)
+            .await
+            .is_err()
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM step_runs").await, 0);
+    assert!(matches!(
+        f.db.provision_claim(&c.id, &c.claim_token).await.unwrap(),
+        atm_infrastructure::workspace::ProvisionOutcome::Ready
+    ));
+    assert!(f.db.initialize_workflow(&c.id, "wrong").await.is_err());
+    f.db.initialize_workflow(&c.id, &c.claim_token)
+        .await
+        .unwrap();
+    assert!(
+        f.db.initialize_workflow(&c.id, &c.claim_token)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM step_runs WHERE status='PENDING'"
+        )
+        .await,
+        2
+    );
+    let (first, second) = tokio::join!(
+        f.db.advance_workflow(&c.id, &c.claim_token),
+        f.db.advance_workflow(&c.id, &c.claim_token),
+    );
+    let step = match (first.unwrap(), second.unwrap()) {
+        (StepAdvance::Started(step), StepAdvance::Busy)
+        | (StepAdvance::Busy, StepAdvance::Started(step)) => step,
+        _ => panic!("exactly one start expected"),
+    };
+    assert_eq!(
+        step.step.kind,
+        atm_application::definitions::StepKind::Agent
+    );
+    assert_eq!(
+        step.step.agent_version_id.as_deref(),
+        Some(f.agent.as_str())
+    );
+    assert!(matches!(
+        f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap(),
+        StepAdvance::Busy
+    ));
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 1);
+    // Simulate a trusted runtime terminal callback; the real runtime owns this proof.
+    sqlx::query("UPDATE step_runs SET status='PASSED',finished_at=? WHERE id=?")
+        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(&step.id)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    let StepAdvance::Started(final_step) =
+        f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap()
+    else {
+        panic!("final step expected")
+    };
+    assert_eq!(
+        final_step.step.kind,
+        atm_application::definitions::StepKind::VerifyGoal
+    );
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM executions WHERE status='VERIFYING'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(&f.db, "SELECT count(*) FROM tasks WHERE status='VERIFYING'").await,
+        1
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 1);
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM executions WHERE status='COMPLETED'"
+        )
+        .await,
+        0
+    );
+    assert!(matches!(
+        f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap(),
+        StepAdvance::Busy
+    ));
+}
+
+#[tokio::test]
+async fn workflow_required_failure_never_starts_verify_and_stale_claim_denied() {
+    use atm_infrastructure::workflow::StepAdvance;
+    let f = Fixture::new().await;
+    f.task(
+        "failed-step",
+        &f.project,
+        vec![f.repos[0].clone()],
+        Priority::Normal,
+        StartMode::Auto,
+    )
+    .await;
+    let c = f.db.claim_next(chrono::Utc::now()).await.unwrap().unwrap();
+    assert_eq!(
+        f.db.provision_claim(&c.id, &c.claim_token).await.unwrap(),
+        atm_infrastructure::workspace::ProvisionOutcome::Ready
+    );
+    f.db.initialize_workflow(&c.id, &c.claim_token)
+        .await
+        .unwrap();
+    assert!(f.db.advance_workflow(&c.id, "stale").await.is_err());
+    let StepAdvance::Started(step) = f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap()
+    else {
+        panic!("agent expected")
+    };
+    sqlx::query("UPDATE step_runs SET status='FAILED',failure_reason='TEST_FIXTURE',finished_at=? WHERE id=?")
+        .bind(chrono::Utc::now().to_rfc3339()).bind(&step.id).execute(f.db.pool()).await.unwrap();
+    assert!(matches!(
+        f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap(),
+        StepAdvance::Blocked
+    ));
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM step_runs WHERE kind='verify_goal' AND status='PENDING'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 1);
+    sqlx::query("UPDATE executions SET status='STOPPING' WHERE id=?")
+        .bind(&c.id)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    assert!(f.db.advance_workflow(&c.id, &c.claim_token).await.is_err());
+}
