@@ -283,6 +283,7 @@ pub mod readonly_git;
 
 pub mod process_identity;
 
+pub mod candidate;
 pub mod check_runtime;
 pub mod coordinator;
 pub mod job_runtime;

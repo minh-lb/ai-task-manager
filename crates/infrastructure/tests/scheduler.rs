@@ -3294,3 +3294,199 @@ async fn coordinator_unknown_agent_identity_retains_lock_after_stop() {
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn verifier_manifest_covers_ignored_modes_and_rejects_out_of_scope() {
+    use atm_infrastructure::{broker::WriteExpectation, workflow::StepAdvance};
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new().await;
+    let (c, step) = broker_fixture(&f, 0, DEVELOPER_POLICY, "src").await;
+    let root = &c.repositories[0].workspace_path;
+    let rid = &f.repos[0];
+    let b =
+        f.db.open_tool_broker(&c.id, &c.claim_token, &step)
+            .await
+            .unwrap();
+    let file = b.read(rid, "src/file").await.unwrap();
+    b.write(
+        rid,
+        "src/file",
+        b"updated".to_vec(),
+        WriteExpectation::Sha256(file.sha256),
+    )
+    .await
+    .unwrap();
+    b.write(rid, "src/new", b"new".to_vec(), WriteExpectation::Absent)
+        .await
+        .unwrap();
+    b.write(
+        rid,
+        "src/.gitignore",
+        b"ignored.tmp\n".to_vec(),
+        WriteExpectation::Absent,
+    )
+    .await
+    .unwrap();
+    b.write(
+        rid,
+        "src/ignored.tmp",
+        b"ignored but in digest".to_vec(),
+        WriteExpectation::Absent,
+    )
+    .await
+    .unwrap();
+    // Seed previous step only to test the trusted verifier, not a fake production inference.
+    sqlx::query("UPDATE step_runs SET status='PASSED' WHERE id=?")
+        .bind(&step)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    let verify = atm_domain::Id::new().to_string();
+    sqlx::query("INSERT INTO step_runs(id,execution_id,step_id,attempt,kind,status) VALUES(?,?,'verify_goal',1,'verify_goal','PENDING')").bind(&verify).bind(&c.id).execute(f.db.pool()).await.unwrap();
+    let StepAdvance::Started(gate) = f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap()
+    else {
+        panic!("verify expected")
+    };
+    assert_eq!(gate.id, verify);
+    let first =
+        f.db.collect_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .unwrap();
+    assert_eq!(
+        first.workspace_digest,
+        f.db.collect_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .unwrap()
+            .workspace_digest
+    );
+    for p in ["src/new", "src/file", "src/ignored.tmp"] {
+        assert!(first.changes.iter().any(|v| v.path == p));
+    }
+    let recorded =
+        f.db.record_candidate_manifest(&c.id, &c.claim_token, &verify)
+            .await
+            .unwrap();
+    assert_eq!(recorded.workspace_digest, first.workspace_digest);
+    let ar: (String, String, i64) =
+        sqlx::query_as("SELECT relative_path,sha256,byte_size FROM artifacts WHERE id=?")
+            .bind(&recorded.artifact_id)
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+    let bytes = std::fs::read(f.dir.path().join("artifacts").join(&ar.0)).unwrap();
+    assert_eq!(atm_application::definitions::text_hash(&bytes), ar.1);
+    assert_eq!(bytes.len() as i64, ar.2);
+    assert!(
+        !String::from_utf8(bytes)
+            .unwrap()
+            .contains("ignored but in digest")
+    );
+    assert_eq!(
+        count(&f.db, "SELECT count(*) FROM criterion_evidence").await,
+        0
+    );
+    assert!(
+        sqlx::query("UPDATE execution_repositories SET base_manifest_hash=? WHERE execution_id=?")
+            .bind("b".repeat(64))
+            .bind(&c.id)
+            .execute(f.db.pool())
+            .await
+            .is_err()
+    );
+    std::fs::set_permissions(root.join("src/new"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_ne!(
+        f.db.collect_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .unwrap()
+            .workspace_digest,
+        first.workspace_digest
+    );
+    std::fs::write(root.join("src2/untracked"), "outside").unwrap();
+    std::fs::set_permissions(
+        root.join("src2/untracked"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    assert!(
+        f.db.collect_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .is_err()
+    );
+    std::fs::remove_file(root.join("src2/untracked")).unwrap();
+    let pointer = std::fs::read(root.join(".git")).unwrap();
+    std::fs::write(root.join(".git"), "gitdir: /tmp/unapproved\n").unwrap();
+    assert!(
+        f.db.collect_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .is_err()
+    );
+    std::fs::write(root.join(".git"), pointer).unwrap();
+    std::os::unix::fs::symlink("../src2/secret", root.join("src/link")).unwrap();
+    assert!(
+        f.db.collect_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM executions WHERE status='COMPLETED'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 1);
+    assert_eq!(
+        std::fs::read(f.temp.path().join("repo0/src/file")).unwrap(),
+        b"original"
+    );
+}
+#[tokio::test]
+async fn verifier_manifest_compares_all_repos_to_pinned_raw_base() {
+    use atm_infrastructure::workflow::StepAdvance;
+    let f = Fixture::new().await;
+    let (c, first, _, _) = check_fixture(&f, "true", 60).await;
+    sqlx::query("UPDATE step_runs SET status='PASSED' WHERE id=?")
+        .bind(&first)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    let verify = atm_domain::Id::new().to_string();
+    sqlx::query("INSERT INTO step_runs(id,execution_id,step_id,attempt,kind,status) VALUES(?,?,'verify',1,'verify_goal','PENDING')").bind(&verify).bind(&c.id).execute(f.db.pool()).await.unwrap();
+    let StepAdvance::Started(gate) = f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap()
+    else {
+        panic!("verify")
+    };
+    assert_eq!(gate.id, verify);
+    let original =
+        f.db.collect_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .unwrap();
+    assert!(original.changes.is_empty());
+    for repo in &c.repositories {
+        std::fs::write(
+            repo.workspace_path.join("src/ok"),
+            format!("changed-{}", repo.repository_id),
+        )
+        .unwrap();
+    }
+    let source = f.temp.path().join("repo0");
+    std::fs::write(source.join("src/ok"), "source-only").unwrap();
+    git(&source, &["add", "."]);
+    commit(&source, "source drift");
+    let changed =
+        f.db.collect_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .unwrap();
+    assert_eq!(changed.changes.len(), 2);
+    assert_ne!(changed.workspace_digest, original.workspace_digest);
+    std::fs::remove_file(c.repositories[0].workspace_path.join("src/ok")).unwrap();
+    assert!(
+        f.db.collect_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .unwrap()
+            .changes
+            .iter()
+            .any(|v| v.kind == "deleted")
+    );
+}
