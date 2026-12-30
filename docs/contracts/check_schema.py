@@ -164,6 +164,18 @@ rejects("repair cannot fail before stop proof","UPDATE step_runs SET status='FAI
 execute("UPDATE step_runs SET runtime_identity_json=? WHERE id='rs'",('{"pid":123,"processGroup":123}',))
 execute("UPDATE step_runs SET stopped_confirmed=1,status='PASSED' WHERE id='rs'")
 print("PASS: exact synthetic repair runtime reserves and settles with proof")
+cleanup_sql="INSERT INTO workspace_cleanup_intents(execution_id,execution_revision,request_hash,root_key,dirty_repositories_json,status,created_at) VALUES('re',1,?,'root-key','[]','PENDING',?)"
+rejects("cleanup cannot begin during active repair",cleanup_sql,(digest,now))
+execute("UPDATE step_runs SET status='CANCELLED' WHERE execution_id='re' AND status='RUNNING'")
+execute("UPDATE executions SET status='STOPPED',stopped_confirmed=1 WHERE id='re'")
+execute("INSERT INTO execution_repositories(execution_id,repository_id,canonical_path,common_dir_key,source_branch,base_commit,working_branch,workspace_path,provisioning_status) VALUES('re','r2','/repo2','/repo2/.git','main','base','atm/re/r2','/data/workspaces/re/r2','PENDING')")
+execute("UPDATE execution_repositories SET provisioning_status='CREATED',base_manifest_json='{}',base_manifest_hash=? WHERE execution_id='re'",(digest,))
+execute(cleanup_sql,(digest,now))
+rejects("cleanup root identity immutable","UPDATE workspace_cleanup_intents SET root_key='different' WHERE execution_id='re'")
+rejects("cleanup cannot claim removal before repositories removed","UPDATE workspace_cleanup_intents SET status='REMOVED',removed_at=? WHERE execution_id='re'",(now,))
+execute("UPDATE execution_repositories SET provisioning_status='REMOVED' WHERE execution_id='re'")
+execute("UPDATE workspace_cleanup_intents SET status='REMOVED',removed_at=? WHERE execution_id='re'",(now,))
+rejects("cleanup intent history immutable","DELETE FROM workspace_cleanup_intents WHERE execution_id='re'")
 db.commit()
 assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 assert db.execute("PRAGMA integrity_check").fetchone()[0] == 'ok'

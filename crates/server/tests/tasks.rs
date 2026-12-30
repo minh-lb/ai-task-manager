@@ -1274,4 +1274,58 @@ async fn candidate_acceptance_http_requires_operator_and_exact_frozen_digest() {
         1
     );
     assert_eq!(sqlx_count(&db, "SELECT count(*) FROM repo_locks").await, 0);
+    let execution_revision: i64 = sqlx::query_scalar("SELECT revision FROM executions WHERE id=?")
+        .bind(&c.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    let cleanup_path = format!("/executions/{}/cleanup", c.id);
+    let cleanup_body = json!({"revision":execution_revision,"confirmDirty":false});
+    for (cookie, expected) in [(None, 401), (Some(client.cookie.as_str()), 403)] {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1{cleanup_path}"))
+            .header("host", "127.0.0.1:9913")
+            .header("origin", "http://127.0.0.1:9913")
+            .header("content-type", "application/json")
+            .header("idempotency-key", "cleanup-unauthorized");
+        if let Some(cookie) = cookie {
+            request = request.header("cookie", cookie);
+        }
+        let result = client
+            .app
+            .clone()
+            .oneshot(request.body(Body::from(cleanup_body.to_string())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(result.status(), expected);
+    }
+    assert!(c.repositories[0].workspace_path.exists());
+    let (status, cleaned) = client
+        .call(
+            "POST",
+            &cleanup_path,
+            cleanup_body.clone(),
+            Some("cleanup-authorized"),
+        )
+        .await;
+    assert_eq!(status, 200, "{cleaned}");
+    assert_eq!(cleaned["cleaned"], true);
+    assert_eq!(
+        client
+            .call(
+                "POST",
+                &cleanup_path,
+                cleanup_body,
+                Some("cleanup-authorized")
+            )
+            .await,
+        (200, cleaned)
+    );
+    assert!(!c.repositories[0].workspace_path.exists());
+    assert!(repo_path.exists());
+    assert_eq!(
+        db.acceptance_artifact(artifact).await.unwrap(),
+        bytes.as_ref()
+    );
 }

@@ -25,6 +25,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/tasks/{id}/retry", post(retry_task))
         .route("/api/v1/tasks/{id}/stop", post(stop_task))
         .route("/api/v1/artifacts/{id}", get(get_artifact))
+        .route("/api/v1/executions/{id}/cleanup", post(cleanup_execution))
         .route(
             "/api/v1/executions/{id}/reconcile",
             post(reconcile_execution),
@@ -160,6 +161,19 @@ pub async fn reconcile_execution(
 ) -> Result<Json<ReconcileDetail>, ApiError> {
     Ok(Json(
         s.db.reconcile_execution(&id(&raw)?, json(input)?, key(&h)?)
+            .await?,
+    ))
+}
+
+#[utoipa::path(post,path="/api/v1/executions/{id}/cleanup",params(("id"=String,Path),("Idempotency-Key"=String,Header),("X-CSRF-Token"=String,Header)),request_body=CleanupCommand,responses((status=200,body=CleanupDetail),(status=400,body=ErrorResponse),(status=401,body=ErrorResponse),(status=403,body=ErrorResponse),(status=404,body=ErrorResponse),(status=409,body=ErrorResponse),(status=422,body=ErrorResponse),(status=503,body=ErrorResponse)))]
+pub async fn cleanup_execution(
+    State(s): State<AppState>,
+    Path(raw): Path<String>,
+    h: HeaderMap,
+    input: Result<Json<CleanupCommand>, JsonRejection>,
+) -> Result<Json<CleanupDetail>, ApiError> {
+    Ok(Json(
+        s.db.cleanup_execution(&id(&raw)?, json(input)?, key(&h)?)
             .await?,
     ))
 }

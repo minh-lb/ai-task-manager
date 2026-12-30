@@ -1294,6 +1294,132 @@
         }
       }
     },
+    "/api/v1/executions/{id}/cleanup": {
+      "post": {
+        "tags": [
+          "tasks"
+        ],
+        "operationId": "cleanup_execution",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CleanupCommand"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CleanupDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/executions/{id}/reconcile": {
       "post": {
         "tags": [
@@ -7443,6 +7569,57 @@
             "type": "boolean"
           },
           "timeoutSeconds": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "CleanupCommand": {
+        "type": "object",
+        "required": [
+          "revision",
+          "confirmDirty"
+        ],
+        "properties": {
+          "confirmDirty": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CleanupDetail": {
+        "type": "object",
+        "required": [
+          "executionId",
+          "revision",
+          "cleaned",
+          "dirtyRepositoryIds",
+          "removedRepositoryIds"
+        ],
+        "properties": {
+          "cleaned": {
+            "type": "boolean"
+          },
+          "dirtyRepositoryIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "executionId": {
+            "type": "string"
+          },
+          "removedRepositoryIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "revision": {
             "type": "integer",
             "format": "int64"
           }
