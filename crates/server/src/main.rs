@@ -1,3 +1,4 @@
+mod control;
 use atm_infrastructure::{DataDirectory, Database};
 use atm_server::{AppState, openapi, router, router_with_web};
 use axum::http::HeaderValue;
@@ -130,13 +131,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         None => router(state),
     };
+    let (control_stop, mut control_rx) = tokio::sync::watch::channel(false);
+    let control =
+        control::ControlServer::start(data.path(), format!("http://{addr}"), control_stop.clone())?;
     // Fragment is consumed once by the same-origin browser UI, never sent as a URL query.
     println!("http://{addr}/#token={token}");
     let (dispatch_stop, dispatcher) = db.start_coordinator();
     let stopping = dispatch_stop.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            tokio::select! {_=tokio::signal::ctrl_c()=>{}, _=control_rx.wait_for(|stop|*stop)=>{}}
+            control_stop.send_replace(true);
             stopping.send_replace(true);
         })
         .await?;
@@ -153,5 +158,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
     }
     db.close().await;
+    control.close().await;
     Ok(())
 }
