@@ -9,7 +9,8 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parent
-UNAVAILABLE = "--bridge-unavailable" in sys.argv
+TESTER = "--tester-unavailable" in sys.argv
+UNAVAILABLE = "--bridge-unavailable" in sys.argv or TESTER
 BRIDGE = "--bridge" in sys.argv or UNAVAILABLE
 seen = []
 errors = []
@@ -26,7 +27,7 @@ class Provider(BaseHTTPRequestHandler):
             messages = request["messages"]
             if BRIDGE:
                 names = sorted(tool["function"]["name"] for tool in request.get("tools", []))
-                assert names == ["atm_list", "atm_read"], names
+                assert names == (["atm_list", "atm_read", "atm_run_check"] if TESTER else ["atm_list", "atm_read"]), names
                 assert "private-bridge-probe" in json.dumps(messages)
                 assert "ATM_BRIDGE_TOKEN" not in json.dumps(request)
                 assert "/tmp/atm-pi-" not in json.dumps(request)
@@ -46,8 +47,8 @@ class Provider(BaseHTTPRequestHandler):
                     chunks = [({"role":"assistant","content":"ATM_BRIDGE_UNAVAILABLE_OK" if UNAVAILABLE else json.dumps(goal,separators=(",",":"))},None),({},"stop")]
                 else:
                     seen.append("tool")
-                    args = json.dumps({"repo":"00000000-0000-4000-8000-000000000001","path":"src/file"})
-                    chunks = [({"role":"assistant","tool_calls":[{"index":0,"id":"call_bridge","type":"function","function":{"name":"atm_read","arguments":args}}]},None),({},"tool_calls")]
+                    args = json.dumps({"checkId":"00000000-0000-4000-8000-000000000001"} if TESTER else {"repo":"00000000-0000-4000-8000-000000000001","path":"src/file"})
+                    chunks = [({"role":"assistant","tool_calls":[{"index":0,"id":"call_bridge","type":"function","function":{"name":"atm_run_check" if TESTER else "atm_read","arguments":args}}]},None),({},"tool_calls")]
             else:
                 assert not request.get("tools"), "host or extension tool exposed"
                 assert "private-launcher-probe" in json.dumps(messages)
@@ -81,6 +82,8 @@ def main():
         env["ATM_TEST_PI_BRIDGE_URL" if BRIDGE else "ATM_TEST_PI_FIXTURE_URL"] = f"http://127.0.0.1:{server.server_port}/v1"
         if UNAVAILABLE:
             env["ATM_TEST_PI_BRIDGE_UNAVAILABLE"] = "1"
+        if TESTER:
+            env["ATM_TEST_PI_BRIDGE_TESTER"] = "1"
         test = "pinned_private_bridge_loopback" if BRIDGE else "pinned_private_launcher_loopback"
         subprocess.run(["cargo","test","--locked","-p","atm-infrastructure","--lib",
                         f"pi_launcher::tests::{test}","--","--nocapture"],

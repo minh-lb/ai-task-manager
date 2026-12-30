@@ -29,8 +29,8 @@ pub const IMAGE: &str =
     "alpine:3.23.2@sha256:865b95f46d98cf867a156fe4a135ad3fe50d2056aa3f25ed31662dff6da4eb62";
 const MAX_LOG: usize = 1024 * 1024;
 type Result<T> = std::result::Result<T, BrokerError>;
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CheckResult {
     pub job_id: String,
     pub status: String,
@@ -471,6 +471,31 @@ fn store_logs(p: &PreparedCheck, output: &Output) -> Result<(String, String)> {
         out.sync_all().map_err(|_| BrokerError::Unavailable)?;
     }
     Ok((text_hash(&output.stdout), text_hash(&output.stderr)))
+}
+impl Database {
+    /// Read-only readiness probe of the exact trusted daemon and pinned image.
+    /// Never pull an image, execute a candidate, or use inherited Docker config.
+    pub(crate) async fn docker_ready(&self) -> bool {
+        if !cfg!(target_os = "linux")
+            || docker_binary().is_none()
+            || workspace_git::workspace_key(&self.data_root)
+                .ok()
+                .as_deref()
+                != Some(&self.data_root_key)
+        {
+            return false;
+        }
+        let parent = self.data_root.join("dispatch-probes");
+        if workspace_git::private_parent(&parent).is_err() {
+            return false;
+        }
+        let Ok(config) = workspace_git::OwnedDir::create(&parent.join(catalog::id())) else {
+            return false;
+        };
+        let available = matches!(cli(config.path(), &strs(&["version","--format","{{.Server.Version}}"]),Duration::from_secs(10),None).await,Ok(ref o) if o.ok())
+            && matches!(cli(config.path(),&strs(&["image","inspect","--format","{{.Id}}",IMAGE]),Duration::from_secs(10),None).await,Ok(ref o) if o.ok() && std::str::from_utf8(&o.stdout).ok().and_then(|s|s.trim().strip_prefix("sha256:")).is_some_and(hex_id));
+        config.rollback().is_ok() && available
+    }
 }
 impl Database {
     /// Intent only. The worker observes it and confirms the exact container stopped.

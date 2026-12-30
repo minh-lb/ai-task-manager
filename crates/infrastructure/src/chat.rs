@@ -665,7 +665,7 @@ impl Database {
         grace: std::time::Duration,
     ) -> std::result::Result<String, &'static str> {
         use crate::{
-            goal_versions::runtime::{PromptRun, RunResult},
+            goal_versions::runtime::{PromptAuthority, PromptRun, RunResult},
             pi_bridge::Bridge,
             readonly_git::ChatReadBroker,
         };
@@ -723,7 +723,7 @@ impl Database {
                 }
             }
             self.run_pi_prompt(PromptRun {
-                jid,
+                authority: PromptAuthority::ReadOnlyJob(jid),
                 provider: &provider,
                 revision,
                 bundle: &bundle,
