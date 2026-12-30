@@ -226,6 +226,22 @@ impl Database {
     /// Claim at most one eligible task; concurrent callers revalidate capacity and locks inside
     /// BEGIN IMMEDIATE. The clock is supplied by the trusted coordinator for deterministic tests.
     pub async fn claim_next(&self, now: DateTime<Utc>) -> Result<Option<Claim>> {
+        self.claim_next_inner(now, false).await
+    }
+    pub(crate) async fn dispatch_capacity_available(&self) -> Result<bool> {
+        let mut tx = self.pool().begin().await?;
+        let available = capacity(&mut tx).await?;
+        tx.commit().await?;
+        Ok(available)
+    }
+    pub(crate) async fn claim_next_production(&self, now: DateTime<Utc>) -> Result<Option<Claim>> {
+        self.claim_next_inner(now, true).await
+    }
+    async fn claim_next_inner(
+        &self,
+        now: DateTime<Utc>,
+        production: bool,
+    ) -> Result<Option<Claim>> {
         let timestamp = utc(now);
         let mut read = self.pool().begin().await?;
         if !capacity(&mut read).await? {
@@ -309,6 +325,24 @@ impl Database {
                     continue;
                 }
                 Err(e) => return Err(e),
+            }
+            if production {
+                let mut available = self.pi_runtime.get().is_some();
+                for provider in &v.envelope.policies.providers {
+                    if self
+                        .selected_provider_revision(&mut tx, provider)
+                        .await
+                        .is_err()
+                    {
+                        available = false;
+                        break;
+                    }
+                }
+                if !available {
+                    block(&mut tx, &candidate, "PROVIDER_UNAVAILABLE", &timestamp).await?;
+                    tx.commit().await?;
+                    continue;
+                }
             }
             if !lock_available(&mut tx, &v.envelope).await? {
                 continue;

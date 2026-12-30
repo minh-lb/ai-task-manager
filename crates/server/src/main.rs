@@ -132,12 +132,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     // Fragment is consumed once by the same-origin browser UI, never sent as a URL query.
     println!("http://{addr}/#token={token}");
+    let (dispatch_stop, dispatcher) = db.start_coordinator();
+    let stopping = dispatch_stop.clone();
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
+            stopping.send_replace(true);
         })
         .await?;
+    dispatch_stop.send_replace(true);
     let grace = std::time::Duration::from_secs(30);
+    if tokio::time::timeout(grace, dispatcher).await.is_err() {
+        eprintln!("Workflow shutdown proof unavailable; durable fences retained for recovery.");
+    }
     let (goal_stopped, chat_stopped) =
         tokio::join!(db.drain_pi_goal_jobs(grace), db.drain_pi_chat_jobs(grace));
     if !goal_stopped.unwrap_or(false) || !chat_stopped.unwrap_or(false) {

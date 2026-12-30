@@ -148,6 +148,10 @@ pub(crate) async fn task_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Resul
             commands
         }
         TaskStatus::Queued => vec!["stop", "scope-revision"],
+        TaskStatus::Running
+        | TaskStatus::Verifying
+        | TaskStatus::Fixing
+        | TaskStatus::AwaitingAcceptance => vec!["stop"],
         TaskStatus::Stopped | TaskStatus::Failed | TaskStatus::Blocked => {
             let mut commands = vec!["scope-revision"];
             if effective_goal.as_ref().is_some_and(|g| g.approved) {
@@ -164,7 +168,8 @@ pub(crate) async fn task_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Resul
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?
-        .flatten()
+        .flatten().or(sqlx::query_scalar::<_,Option<String>>("SELECT failure_reason FROM executions WHERE task_id=? AND status='BLOCKED' ORDER BY run_number DESC LIMIT 1")
+            .bind(id).fetch_optional(&mut **tx).await?.flatten())
     } else if status == TaskStatus::Interrupted {
         Some("RECONCILIATION_REQUIRED".into())
     } else {
@@ -179,7 +184,24 @@ pub(crate) async fn task_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Resul
         if enabled == Some(0) {
             allowed_commands.push("run")
         } else {
-            blocked_reason = Some("RUNTIME_UNAVAILABLE".into())
+            blocked_reason = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT blocked_reason FROM queue_entries WHERE task_id=?",
+            )
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .flatten()
+        }
+    }
+    if status == TaskStatus::Blocked {
+        let active: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM executions WHERE task_id=? AND status='BLOCKED')",
+        )
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await?;
+        if active != 0 {
+            allowed_commands = vec!["stop"];
         }
     }
     if status == TaskStatus::Blocked

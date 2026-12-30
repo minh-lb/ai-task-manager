@@ -75,6 +75,9 @@ enum ToolRequest {
         repo: String,
         path: String,
     },
+    RunCheck {
+        check_id: String,
+    },
 }
 impl ToolRequest {
     fn writes(&self) -> bool {
@@ -118,7 +121,12 @@ impl Authority {
             _ => Ok(()),
         }
     }
-    async fn execute(&self, request: &ToolRequest) -> Value {
+    async fn execute(
+        &self,
+        request: &ToolRequest,
+        expiry: Instant,
+        stop: watch::Receiver<bool>,
+    ) -> Value {
         let result = match self {
             Self::Execution(b) => match request {
                 ToolRequest::Read { repo, path } => match b.read(repo, path).await {
@@ -167,6 +175,10 @@ impl Authority {
                     b.delete(repo, path, expected).await.map(|_| json!({}))
                 }
                 ToolRequest::Mkdir { repo, path } => b.mkdir(repo, path).await.map(|_| json!({})),
+                ToolRequest::RunCheck { check_id } => b
+                    .run_check(check_id, expiry, Some(stop))
+                    .await
+                    .map(|result| json!(result)),
             },
             Self::Goal(b) => match request {
                 ToolRequest::Read { repo, path } => match b.read(repo, path).await {
@@ -285,6 +297,7 @@ pub(crate) struct BridgeGrant {
     pub(crate) path: PathBuf,
     pub(crate) token: Zeroizing<String>,
     pub(crate) write: bool,
+    checks: bool,
     pub(crate) session_id: String,
     pub(crate) provider: Option<MaterialProvider>,
     expiry: Instant,
@@ -300,11 +313,18 @@ impl BridgeGrant {
                 .join("broker.sock"),
             token: Zeroizing::new("fixture-capability-not-a-secret".into()),
             write: false,
+            checks: false,
             session_id: session_id.into(),
             provider: None,
             expiry: Instant::now() + Duration::from_secs(60),
             live,
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn unavailable_tester_fixture(session_id: &str) -> Self {
+        let mut grant = Self::unavailable_fixture(session_id);
+        grant.checks = true;
+        grant
     }
     pub(crate) fn check(&self, session: &str, material: Option<&MaterialProvider>) -> Result<()> {
         if self.session_id != session
@@ -331,8 +351,19 @@ impl BridgeGrant {
     pub(crate) fn tools(&self) -> &'static str {
         if self.write {
             "atm_read,atm_list,atm_write,atm_delete,atm_mkdir"
+        } else if self.checks {
+            "atm_read,atm_list,atm_run_check"
         } else {
             "atm_read,atm_list"
+        }
+    }
+    pub(crate) fn mode(&self) -> &'static str {
+        if self.write {
+            "developer"
+        } else if self.checks {
+            "tester"
+        } else {
+            "reader"
         }
     }
 }
@@ -343,8 +374,7 @@ pub struct Bridge {
 }
 impl Bridge {
     /// Exact authorized execution step and exact manager-created session ID.
-    /// Tester check dispatch will be added with supervised cancellation;
-    /// file-tool grant never offers an arbitrary shell or check command.
+    /// Only the approved Tester policy adds a typed check ID; no shell/argv tool.
     pub fn for_execution(broker: ToolBroker, session_id: &str, lifetime: Duration) -> Result<Self> {
         if !broker::valid_id(session_id) {
             return Err(BridgeError::Unavailable);
@@ -407,6 +437,7 @@ impl Bridge {
         if lifetime.is_zero() || lifetime > Duration::from_secs(24 * 3600) {
             return Err(BridgeError::Unavailable);
         }
+        let checks = matches!(&authority, Authority::Execution(b) if b.checks_allowed());
         let mut root = SocketRoot::create()?;
         let listener = root.bind()?;
         let path = root.socket.clone();
@@ -439,6 +470,7 @@ impl Bridge {
                 path,
                 token,
                 write,
+                checks,
                 session_id: session_id.into(),
                 provider,
                 expiry,
@@ -451,20 +483,19 @@ impl Bridge {
     pub fn tool_names(&self) -> &'static str {
         self.grant.tools()
     }
-    /// Manager preflight through the same socket and actual durable authority.
-    /// Does not reveal any file data or capability to callers.
-    pub async fn verify_readable(&self, repository_id: &str) -> Result<()> {
-        if !broker::valid_id(repository_id)
-            || *self.grant.live.borrow()
-            || Instant::now() >= self.grant.expiry
-        {
+    /// Trusted manager request through the same private protocol as Pi.
+    async fn request_bound(&self, request: Value, limit: Duration) -> Result<Value> {
+        if *self.grant.live.borrow() || Instant::now() >= self.grant.expiry {
             return Err(BridgeError::Revoked);
         }
         let probe = async {
             let mut stream = UnixStream::connect(&self.grant.path)
                 .await
                 .map_err(|_| BridgeError::Unavailable)?;
-            let mut bytes=Zeroizing::new(serde_json::to_vec(&json!({"token":self.grant.token.as_str(),"request":{"op":"list","repo":repository_id,"path":"."}})).map_err(|_|BridgeError::Unavailable)?);
+            let mut bytes = Zeroizing::new(
+                serde_json::to_vec(&json!({"token":self.grant.token.as_str(),"request":request}))
+                    .map_err(|_| BridgeError::Unavailable)?,
+            );
             bytes.push(b'\n');
             stream
                 .write_all(&bytes)
@@ -475,14 +506,46 @@ impl Bridge {
                 .map_err(|_| BridgeError::Unavailable)?;
             let value: Value =
                 serde_json::from_slice(&response).map_err(|_| BridgeError::Unavailable)?;
-            if value["ok"] != true || !value["result"]["entries"].is_array() {
+            if value["ok"] != true {
                 return Err(BridgeError::Unavailable);
             }
-            Ok(())
+            value.get("result").cloned().ok_or(BridgeError::Unavailable)
         };
-        timeout(IO_LIMIT, probe)
+        timeout(limit, probe)
             .await
             .map_err(|_| BridgeError::Unavailable)?
+    }
+    /// Manager preflight through the same socket and actual durable authority.
+    /// Does not reveal file data or capability.
+    pub async fn verify_readable(&self, repository_id: &str) -> Result<()> {
+        if !broker::valid_id(repository_id) {
+            return Err(BridgeError::Revoked);
+        }
+        let result = self
+            .request_bound(
+                json!({"op":"list","repo":repository_id,"path":"."}),
+                IO_LIMIT,
+            )
+            .await?;
+        if !result["entries"].is_array() {
+            return Err(BridgeError::Unavailable);
+        }
+        Ok(())
+    }
+    /// Manager-controlled invocation for the approved Tester bridge. The same
+    /// exact typed request is available to Pi; neither path accepts argv or paths.
+    pub async fn run_approved_check(
+        &self,
+        check_id: &str,
+    ) -> Result<crate::docker_check::CheckResult> {
+        if !self.grant.checks || !broker::valid_id(check_id) {
+            return Err(BridgeError::Revoked);
+        }
+        let limit = self.grant.expiry.saturating_duration_since(Instant::now());
+        let result = self
+            .request_bound(json!({"op":"run_check","check_id":check_id}), limit)
+            .await?;
+        serde_json::from_value(result).map_err(|_| BridgeError::Unavailable)
     }
     /// Stop accepting then await all accepted operations. No task abort: file
     /// operations may be blocking and the coordinator must retain locks until
@@ -545,7 +608,7 @@ async fn handle(
         {
             denied("SCOPE_DENIED")
         }
-        Ok(r) => authority.execute(&r.request).await, // accepted operation must drain
+        Ok(r) => authority.execute(&r.request, expiry, stop.clone()).await, // accepted operation must drain
     };
     let mut response = serde_json::to_vec(&value).unwrap_or_default();
     if response.is_empty() || response.len() >= MAX_FRAME {
@@ -615,6 +678,16 @@ mod tests {
     async fn strict_protocol_and_scope_over_private_socket_pair() {
         let read =
             json!({"op":"read","repo":"00000000-0000-4000-8000-000000000001","path":"src/file"});
+        assert_eq!(
+            pair_request(
+                "valid-token",
+                json!({"op":"run_check","check_id":"00000000-0000-4000-8000-000000000001"}),
+                false
+            )
+            .await["code"],
+            "SCOPE_DENIED"
+        );
+        assert_eq!(pair_request("valid-token",json!({"op":"run_check","check_id":"00000000-0000-4000-8000-000000000001","argv":["sh"]}),false).await["code"],"INVALID_REQUEST");
         assert_eq!(
             pair_request("bad", read.clone(), false).await["code"],
             "SCOPE_DENIED"

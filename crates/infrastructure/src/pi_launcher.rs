@@ -228,10 +228,7 @@ impl RuntimeBundle {
                 .args(["--tools", grant.tools()])
                 .env("ATM_BRIDGE_SOCKET", &grant.path)
                 .env("ATM_BRIDGE_TOKEN", grant.token.as_str())
-                .env(
-                    "ATM_BRIDGE_MODE",
-                    if grant.write { "developer" } else { "reader" },
-                );
+                .env("ATM_BRIDGE_MODE", grant.mode());
         } else {
             c.arg("--no-tools");
         }
@@ -766,7 +763,12 @@ mod tests {
         } else {
             Some(Bridge::fixture(&id, Duration::from_secs(60)).unwrap())
         };
-        let no_socket = BridgeGrant::unavailable_fixture(&id);
+        let no_socket = if std::env::var_os("ATM_TEST_PI_BRIDGE_TESTER").is_some() {
+            assert!(unavailable);
+            BridgeGrant::unavailable_tester_fixture(&id)
+        } else {
+            BridgeGrant::unavailable_fixture(&id)
+        };
         let grant = match &bridge {
             Some(bridge) => {
                 bridge.grant.check(&id, None).unwrap();

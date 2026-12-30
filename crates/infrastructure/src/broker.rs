@@ -97,6 +97,7 @@ pub struct ToolBroker {
     step_run: String,
     binding: Binding,
     write_allowed: bool,
+    checks_allowed: bool,
     provider: atm_application::goals::MaterialProvider,
 }
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -332,6 +333,7 @@ impl Database {
             step_run: step_run.into(),
             binding: auth.binding,
             write_allowed: auth.policy.write_approved_scope,
+            checks_allowed: auth.policy.approved_checks && !auth.policy.write_approved_scope,
             provider,
         })
     }
@@ -339,6 +341,29 @@ impl Database {
 impl ToolBroker {
     pub(crate) fn write_allowed(&self) -> bool {
         self.write_allowed
+    }
+    pub(crate) fn checks_allowed(&self) -> bool {
+        self.checks_allowed
+    }
+    pub async fn run_check(
+        &self,
+        check_id: &str,
+        deadline: tokio::time::Instant,
+        stop: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<crate::docker_check::CheckResult> {
+        if !self.checks_allowed || !valid_id(check_id) {
+            return Err(BrokerError::ScopeDenied);
+        }
+        self.db
+            .supervise_approved_check(
+                &self.execution,
+                &self.claim_token,
+                &self.step_run,
+                check_id,
+                deadline,
+                stop,
+            )
+            .await
     }
     pub(crate) fn approved_provider(&self) -> &atm_application::goals::MaterialProvider {
         &self.provider

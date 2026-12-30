@@ -158,8 +158,15 @@ impl Database {
         };
         let _gate = self.exclusive_tool_gate().await;
         let mut tx = self.begin().await.map_err(|_| BrokerError::Unavailable)?;
-        let (current, _) = broker::authorize_check(&mut tx, execution, claim, step, check).await?;
-        if current.goal_hash != auth.goal_hash || path != expected_path {
+        let current = broker::authorize_check(&mut tx, execution, claim, step, check).await;
+        if !matches!(current, Ok((ref current, _)) if current.goal_hash == auth.goal_hash)
+            || path != expected_path
+        {
+            // The blocking snapshot worker has returned under the gate; no
+            // container create intent exists. Settle only this owned PREPARING job.
+            sqlx::query("UPDATE sandbox_jobs SET status='FAILED',stopped_confirmed=1,error_code='SCOPE_REVOKED',updated_at=?,finished_at=? WHERE id=? AND execution_id=? AND claim_token=? AND status='PREPARING' AND container_id IS NULL")
+                .bind(catalog::now()).bind(catalog::now()).bind(&id).bind(execution).bind(claim).execute(&mut *tx).await?;
+            tx.commit().await?;
             return Err(BrokerError::ScopeDenied);
         }
         let cancelled:i64=sqlx::query_scalar("SELECT cancel_requested FROM sandbox_jobs WHERE id=? AND claim_token=? AND status='PREPARING'").bind(&id).bind(claim).fetch_one(&mut *tx).await?;
