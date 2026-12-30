@@ -228,11 +228,7 @@ pub(crate) async fn task_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Resul
         effective_goal,
         allowed_commands,
         blocked_reason,
-        progress_percent: if status == TaskStatus::Completed {
-            100
-        } else {
-            0
-        },
+        progress_percent: crate::execution_read::task_progress(tx, id, status.as_str()).await?,
         created_at: r.try_get("created_at")?,
         updated_at: r.try_get("updated_at")?,
     })

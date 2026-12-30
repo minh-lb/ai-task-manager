@@ -27,6 +27,7 @@ use uuid::Uuid;
 mod catalog;
 mod chat;
 mod definitions;
+mod execution_read;
 mod goals;
 mod settings;
 mod tasks;
@@ -416,6 +417,7 @@ fn base_router() -> Router<AppState> {
         .merge(settings::routes())
         .merge(definitions::routes())
         .merge(tasks::routes())
+        .merge(execution_read::routes())
         .merge(goals::routes())
         .merge(chat::routes())
         .route("/api/{*rest}", get(api_not_found).post(api_not_found))
@@ -492,6 +494,13 @@ pub fn router_with_web(state: AppState, web: &std::path::Path, csp: HeaderValue)
         tasks::reconcile_execution,
         tasks::decide_acceptance,
         tasks::revise_scope,
+        execution_read::history,
+        execution_read::detail,
+        execution_read::steps,
+        execution_read::step_evidence,
+        execution_read::evidence,
+        execution_read::summary,
+        execution_read::logs,
         goals::generate,
         goals::history,
         goals::detail,
