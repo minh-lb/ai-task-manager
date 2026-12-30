@@ -9,6 +9,7 @@ import {once} from 'node:events';
 import {createInterface} from 'node:readline';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {createHash} from 'node:crypto';
+import {assertPersistedProject} from './package-smoke-contract.mjs';
 const artifact=path.resolve(process.argv[2]??'');assert.ok(process.argv.length===3);
 const expected=fs.readFileSync(`${artifact}.sha256`,'utf8').trim();assert.equal(expected,`${createHash('sha256').update(fs.readFileSync(artifact)).digest('hex')}  ${path.basename(artifact)}`);
 const temp=fs.mkdtempSync(path.join(os.tmpdir(),'atm-pkg-smoke-'));const prefix=path.join(temp,'prefix'),data=path.join(temp,'data');let child;let activeData=data;
@@ -37,14 +38,14 @@ try{
  const create=await fetch(`${origin}/api/v1/projects`,{method:'POST',headers:auth,body:JSON.stringify({name:'Package persistence fixture'})});assert.equal(create.status,201);const project=(await create.json()).id;assert.ok(project);
  await stop(cli,exited);
  started=await start(cli);({origin,token,exited}=started);const auth2=await session(origin,token);
- const persisted=await fetch(`${origin}/api/v1/projects/${project}`,{headers:auth2});assert.equal(persisted.status,200);assert.equal((await persisted.json()).item.name,'Package persistence fixture');
+ const persisted=await fetch(`${origin}/api/v1/projects/${project}`,{headers:auth2});await assertPersistedProject(persisted,project,'Package persistence fixture');
  const lockedArchive=path.join(temp,'locked-backup');const locked=spawnSync(cli,['backup',lockedArchive,'--data-dir',data],{encoding:'utf8',timeout:10000,maxBuffer:4096});assert.equal(locked.error,undefined);assert.ok(Number.isInteger(locked.status)&&locked.status!==0);assert.ok(!fs.existsSync(lockedArchive));
  await stop(cli,exited);
  const backup=path.join(temp,'backup'),restored=path.join(temp,'restored');
  const archiveSummary=JSON.parse(call(cli,['backup',backup,'--data-dir',data]));assert.equal(archiveSummary.credentialsIncluded,false);
  const restoreSummary=JSON.parse(call(cli,['restore',backup,'--data-dir',restored]));assert.equal(restoreSummary.credentialsIncluded,false);
  started=await start(cli,restored);({origin,token,exited}=started);const auth3=await session(origin,token);
- const restoredProject=await fetch(`${origin}/api/v1/projects/${project}`,{headers:auth3});assert.equal(restoredProject.status,200);assert.equal((await restoredProject.json()).item.name,'Package persistence fixture');
+ const restoredProject=await fetch(`${origin}/api/v1/projects/${project}`,{headers:auth3});await assertPersistedProject(restoredProject,project,'Package persistence fixture');
  await stop(cli,exited,restored);
  console.log('PASS: offline install, manifest/doctor, actual native manager, singleton, static UI/CSP, bootstrap, durable SQLite, authenticated stop/restart and fresh offline backup/restore');
 }finally{

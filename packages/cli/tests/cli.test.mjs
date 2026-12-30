@@ -50,3 +50,14 @@ test('unsafe descriptor mode is rejected before any socket access',async t=>{
   writeFileSync(join(root,'control.json'),JSON.stringify({version:1,token:randomUUID()}),{mode:0o644});
   await assert.rejects(controlRequest(root,'stop'),/private/i);
 });
+
+test('package persistence assertion requires the flat project detail contract',async()=>{
+  const {assertPersistedProject}=await import('../../../scripts/package-smoke-contract.mjs');
+  const project={id:'fixture-project',name:'Package persistence fixture',revision:0,asOfCursor:1};
+  const response=(value,status=200)=>new Response(JSON.stringify(value),{status});
+  await assertPersistedProject(response(project),project.id,project.name);
+  await assert.rejects(assertPersistedProject(response({item:project}),project.id,project.name));
+  await assert.rejects(assertPersistedProject(response({...project,id:'other'}),project.id,project.name));
+  await assert.rejects(assertPersistedProject(response({...project,name:'wrong'}),project.id,project.name));
+  await assert.rejects(assertPersistedProject(response(project,404),project.id,project.name));
+});
