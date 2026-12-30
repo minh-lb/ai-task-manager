@@ -32,16 +32,33 @@ test("operator bootstrap, refresh and four-route navigation", {timeout:60000}, a
     assert.equal(response.status(),200);
     assert.match(response.headers()["content-security-policy"],/script-src 'self' 'sha256-/);
     assert.ok(!response.headers()["content-security-policy"].includes("script-src 'self' 'unsafe-inline'"));
-    await page.getByText("Local session ready",{exact:true}).waitFor();
+    await page.getByText("Phiên cục bộ sẵn sàng",{exact:true}).waitFor();
     assert.equal(new URL(page.url()).hash,"");
     assert.equal(await page.evaluate(()=>document.cookie),"");
-    await page.getByRole("link",{name:"Projects"}).click();
+    await page.getByRole("link",{name:"Dự án",exact:true}).waitFor();
+    assert.equal(await page.locator("html").getAttribute("lang"),"vi");
+    assert.equal(await page.locator("html").getAttribute("data-theme"),"dark");
+    const initialEvents=await page.evaluate(async()=>{const r=await fetch("/api/v1/events");return {status:r.status,body:await r.json()}});
+    assert.equal(initialEvents.status,200);assert.deepEqual(initialEvents.body.items,[]);
+    const changed=await page.evaluate(async()=>{
+      const session=await(await fetch("/api/v1/session")).json();
+      const current=await(await fetch("/api/v1/settings")).json();
+      const response=await fetch("/api/v1/settings",{method:"PATCH",headers:{"content-type":"application/json","X-CSRF-Token":session.csrfToken},
+        body:JSON.stringify({revision:current.revision,settings:{...current.settings,locale:"en",theme:"light"}})});
+      return response.status;
+    });
+    assert.equal(changed,200);
+    await page.reload();
+    await page.getByText("Local session ready",{exact:true}).waitFor();
+    await page.waitForFunction(()=>document.documentElement.lang==="en"&&document.documentElement.dataset.theme==="light");
+    assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).colorScheme),"light");
+    await page.getByRole("link",{name:"Projects",exact:true}).click();
     await page.getByRole("heading",{name:"Projects"}).waitFor();
     await page.reload();
     await page.getByText("Local session ready",{exact:true}).waitFor();
     await page.getByRole("heading",{name:"Projects"}).waitFor();
     const events=await page.evaluate(async()=>{const r=await fetch("/api/v1/events");return {status:r.status,body:await r.json()}});
-    assert.equal(events.status,200);assert.deepEqual(events.body.items,[]);
+    assert.equal(events.status,200);assert.ok(events.body.items.length>=1);
     for(const name of ["Chat","Settings","Tasks"]){
       await page.getByRole("link",{name}).click();
       await page.getByRole("heading",{name}).waitFor();
