@@ -3622,29 +3622,26 @@ async fn supervised_reviewer_structured_rpc_fixture_requires_real_scope_and_stop
         let answer=serde_json::json!({"assessments":[{"criterionId":"manual","rationale":rationale,"references":[{"repositoryId":f.repos[0],"path":"src/file","sha256":text_hash(b"original")}]}]}).to_string();
         // Test-only RPC process, never a provider. It is actually started,
         // handshaken, awaited, and stopped through the production supervisor.
+        // Use POSIX shell builtins only. In particular, /usr/bin/python3 on
+        // macOS can be an Xcode launcher and is not safe for the 5s version probe.
         let script = format!(
-            r#"#!/usr/bin/python3
-import json,sys
-if sys.argv[1:] == ["--version"]:
-    print("v24.24.0")
-    sys.exit(0)
-def send(v): print(json.dumps(v),flush=True)
-for line in sys.stdin:
-    q=json.loads(line)
-    t=q["type"]
-    r={{"type":"response","id":q["id"],"command":t,"success":True}}
-    if t=="get_state":
-        r["data"]={{"model":{{"provider":"openai","id":"gpt-5.2"}},"isStreaming":False,"isCompacting":False,"pendingMessageCount":0}}
-    elif t=="prompt":
-        r["data"]={{"disposition":"started"}}
-    elif t=="get_last_assistant_text":
-        r["data"]={{"text":{}}}
-    else:
-        sys.exit(3)
-    send(r)
-    if t=="prompt":
-        send({{"type":"message_end","message":{{"role":"assistant","stopReason":"stop"}}}})
-        send({{"type":"agent_settled","aborted":False}})
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then printf 'v24.24.0\n'; exit 0; fi
+n=0
+while IFS= read -r line; do
+    n=$((n+1))
+    case "$n:$line" in
+        1:*'"id":"atm-1"'*'"type":"get_state"'*)
+            printf '%s\n' '{{"type":"response","id":"atm-1","command":"get_state","success":true,"data":{{"model":{{"provider":"openai","id":"gpt-5.2"}},"isStreaming":false,"isCompacting":false,"pendingMessageCount":0}}}}';;
+        2:*'"id":"atm-2"'*'"type":"prompt"'*)
+            printf '%s\n' '{{"type":"response","id":"atm-2","command":"prompt","success":true,"data":{{"disposition":"started"}}}}' '{{"type":"message_end","message":{{"role":"assistant","stopReason":"stop"}}}}' '{{"type":"agent_settled","aborted":false}}';;
+        3:*'"id":"atm-3"'*'"type":"get_state"'*)
+            printf '%s\n' '{{"type":"response","id":"atm-3","command":"get_state","success":true,"data":{{"model":{{"provider":"openai","id":"gpt-5.2"}},"isStreaming":false,"isCompacting":false,"pendingMessageCount":0}}}}';;
+        4:*'"id":"atm-4"'*'"type":"get_last_assistant_text"'*)
+            printf '%s\n' '{{"type":"response","id":"atm-4","command":"get_last_assistant_text","success":true,"data":{{"text":{}}}}}';;
+        *) exit 3;;
+    esac
+done
 "#,
             serde_json::to_string(&answer).unwrap()
         );
