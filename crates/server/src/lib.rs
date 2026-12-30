@@ -28,6 +28,7 @@ mod catalog;
 mod chat;
 mod definitions;
 mod execution_read;
+mod event_stream;
 mod goals;
 mod settings;
 mod tasks;
@@ -413,6 +414,7 @@ fn base_router() -> Router<AppState> {
         .route("/api/v1/session", get(session))
         .route("/api/v1/session/logout", post(logout))
         .route("/api/v1/events", get(events))
+        .route("/api/v1/events/ws", get(event_stream::upgrade))
         .merge(catalog::routes())
         .merge(settings::routes())
         .merge(definitions::routes())
@@ -448,6 +450,7 @@ pub fn router_with_web(state: AppState, web: &std::path::Path, csp: HeaderValue)
         session,
         logout,
         events,
+        event_stream::upgrade,
         catalog::list_projects,
         catalog::create_project,
         catalog::get_project,
