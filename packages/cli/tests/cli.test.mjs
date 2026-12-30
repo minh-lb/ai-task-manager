@@ -121,3 +121,28 @@ test('real offline npm install must use secure extraction umask for bundled pack
   const unsafe=install(0o002);assert.throws(()=>verifyManifest(unsafe),/unsafe/i);
   const safe=install(0o022);assert.equal(verifyManifest(safe).version,'0.1.0');
 });
+
+test('package startup diagnostics retain bounded safe error class/exit status without raw stderr',async()=>{
+  const {spawn}=await import('node:child_process');
+  const {once}=await import('node:events');
+  const {captureStartupStderr,startupFailure}=await import('../../../scripts/package-smoke-process.mjs');
+  const secret='secret-token-not-for-log';
+  const raw='x'.repeat(10000)+'\nError: Io(Os { code: 36, kind: InvalidFilename, message: "'+secret+'" })\nhttp://127.0.0.1/#token=012345abcdef\n';
+  const child=spawn(process.execPath,['-e',`process.stderr.write(${JSON.stringify(raw)});process.exitCode=1`],{stdio:['ignore','ignore','pipe']});
+  const stderr=captureStartupStderr(child.stderr);
+  const [code,signal]=await once(child,'close');
+  const message=startupFailure('exit',code,signal,stderr,103);
+  assert.match(message,/exit=1/);assert.match(message,/osCode=36/);assert.match(message,/InvalidFilename/);assert.match(message,/socketPathBytes=103/);
+  assert.ok(!message.includes(secret)&&!message.includes('012345abcdef')&&!message.includes('http://'));
+  assert.ok(message.length<300);
+});
+test('package smoke uses a private short fixture when canonical temp base cannot fit a Unix socket path',async t=>{
+  const {makePackageFixtureDirectory,socketPathBytes,socketPathLimit}=await import('../../../scripts/package-smoke-process.mjs');
+  const base=mkdtempSync(join(tmpdir(),'atm-long-temp-'));t.after(()=>rmSync(base,{recursive:true,force:true}));
+  const long=join(base,'a'.repeat(100));mkdirSync(long);
+  const fixtureRoot=makePackageFixtureDirectory(long);
+  t.after(()=>rmSync(fixtureRoot,{recursive:true,force:true}));
+  assert.ok(socketPathBytes(join(fixtureRoot,'restored'))<=socketPathLimit());
+  assert.equal(statSync(fixtureRoot).mode&0o777,0o700);
+  assert.deepEqual((await import('node:fs')).readdirSync(long),[]);
+});
