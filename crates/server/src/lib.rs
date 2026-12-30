@@ -27,6 +27,8 @@ use uuid::Uuid;
 mod catalog;
 mod chat;
 mod definitions;
+mod event_stream;
+mod execution_read;
 mod goals;
 mod settings;
 mod tasks;
@@ -412,10 +414,12 @@ fn base_router() -> Router<AppState> {
         .route("/api/v1/session", get(session))
         .route("/api/v1/session/logout", post(logout))
         .route("/api/v1/events", get(events))
+        .route("/api/v1/events/ws", get(event_stream::upgrade))
         .merge(catalog::routes())
         .merge(settings::routes())
         .merge(definitions::routes())
         .merge(tasks::routes())
+        .merge(execution_read::routes())
         .merge(goals::routes())
         .merge(chat::routes())
         .route("/api/{*rest}", get(api_not_found).post(api_not_found))
@@ -446,6 +450,7 @@ pub fn router_with_web(state: AppState, web: &std::path::Path, csp: HeaderValue)
         session,
         logout,
         events,
+        event_stream::upgrade,
         catalog::list_projects,
         catalog::create_project,
         catalog::get_project,
@@ -493,6 +498,13 @@ pub fn router_with_web(state: AppState, web: &std::path::Path, csp: HeaderValue)
         tasks::cleanup_execution,
         tasks::decide_acceptance,
         tasks::revise_scope,
+        execution_read::history,
+        execution_read::detail,
+        execution_read::steps,
+        execution_read::step_evidence,
+        execution_read::evidence,
+        execution_read::summary,
+        execution_read::logs,
         goals::generate,
         goals::history,
         goals::detail,
