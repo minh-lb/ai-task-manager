@@ -252,3 +252,27 @@ pub struct AcceptanceDetail {
     pub repositories: Vec<AcceptanceRepository>,
     pub evidence: Vec<AcceptanceEvidence>,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconcileAction {
+    Inspect,
+    ConfirmStopped,
+    TerminateOwned,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReconcileCommand {
+    pub revision: i64,
+    pub action: ReconcileAction,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconcileDetail {
+    pub execution_id: String,
+    pub task_id: String,
+    pub revision: i64,
+    pub status: String,
+    pub stopped_confirmed: bool,
+    pub blockers: Vec<String>,
+}

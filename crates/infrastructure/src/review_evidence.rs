@@ -194,7 +194,7 @@ impl Database {
             .bind(&artifact).bind(execution).bind(format!("{execution}/{name}")).bind(&sha).bind(len as i64).bind(&now).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO evidence(id,execution_id,step_run_id,goal_id,goal_hash,workspace_digest,artifact_id,type,result,source,metadata_json,created_at) VALUES(?,?,?,?,?,?,?,'review',?,'structured_reviewer',?,?)")
             .bind(&evidence).bind(execution).bind(step).bind(&goal_id).bind(&auth.goal_hash).bind(&current.workspace_digest).bind(&artifact)
-            .bind(if clear{"pass"}else{"fail"}).bind(json!({"advisory":true,"assessmentCount":review.assessments.len()}).to_string()).bind(&now).execute(&mut *tx).await?;
+            .bind(if clear{"pass"}else{"fail"}).bind(json!({"advisory":true,"assessmentCount":review.assessments.len(),"blockingFindings":review.assessments.iter().filter(|a|a.rationale!=Rationale::MatchesCriterion).collect::<Vec<_>>()}).to_string()).bind(&now).execute(&mut *tx).await?;
         for a in &review.assessments {
             if auth.envelope.goal.acceptance_criteria.iter().any(|c| {
                 c.id == a.criterion_id

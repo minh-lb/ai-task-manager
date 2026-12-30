@@ -137,6 +137,33 @@ rejects("evidence result immutable","UPDATE evidence SET result='fail' WHERE id=
 rejects("evidence cannot be deleted","DELETE FROM evidence WHERE id='ev'")
 execute("INSERT INTO criterion_evidence VALUES('g','c1','ev')")
 rejects("criterion evidence cannot be deleted","DELETE FROM criterion_evidence WHERE evidence_id='ev'")
+# A synthetic repair attempt must reserve exactly like an Agent, but only
+# under the immutable designated Developer and current durable repair round.
+execute("INSERT INTO tasks(id,project_id,title,instructions,mode,agent_version_id,status,created_at,updated_at) VALUES ('rt','p','Repair','Fix','single_agent','av','AWAITING_APPROVAL',?,?)",(now,now))
+execute("INSERT INTO goal_versions(id,task_id,version,content_json,content_hash,created_at) VALUES ('rg','rt',1,'{}',?,?)",(digest,now))
+execute("UPDATE tasks SET current_goal_id='rg' WHERE id='rt'")
+execute("INSERT INTO goal_approvals VALUES ('rt','rg',?,'operator',?)",(digest,now))
+execute("UPDATE tasks SET effective_goal_id='rg',status='QUEUED' WHERE id='rt'")
+repair_snapshot='{"execution":{"repairAgentVersionId":"av","retryPolicy":{"maxFixRounds":1},"agents":[{"agentVersionId":"av","toolPolicyId":"00000000-0000-4000-8000-000000000011"}]}}'
+execute("INSERT INTO executions(id,task_id,goal_id,goal_hash,run_number,snapshot_json,status,claim_token,created_at,updated_at) VALUES ('re','rt','rg',?,1,?,'RUNNING','repair-token',?,?)",(digest,repair_snapshot,now,now))
+execute("UPDATE tasks SET status='RUNNING' WHERE id='rt'")
+execute("INSERT INTO step_runs(id,execution_id,step_id,attempt,fix_round,kind,agent_version_id,status) VALUES ('rs','re','@atm-repair',1,1,'repair','av','RUNNING')")
+rejects("repair runtime requires current FIXING intent","UPDATE step_runs SET runtime_kind='pi',session_id='repair-session' WHERE id='rs'")
+execute("UPDATE executions SET status='FIXING',fix_rounds=1,pending_repair_json='{}' WHERE id='re'")
+execute("UPDATE tasks SET status='FIXING' WHERE id='rt'")
+execute("INSERT INTO step_runs(id,execution_id,step_id,attempt,fix_round,kind,agent_version_id,status) VALUES ('badrepair','re','@not-repair',1,1,'repair','av','RUNNING')")
+rejects("repair runtime requires reserved synthetic step ID","UPDATE step_runs SET runtime_kind='pi',session_id='bad-repair-session' WHERE id='badrepair'")
+execute("INSERT INTO step_runs(id,execution_id,step_id,attempt,fix_round,kind,agent_version_id,status) VALUES ('badround','re','@atm-repair',1,2,'repair','av','RUNNING')")
+rejects("repair runtime requires exact current round","UPDATE step_runs SET runtime_kind='pi',session_id='bad-round-session' WHERE id='badround'")
+execute("INSERT INTO step_runs(id,execution_id,step_id,attempt,fix_round,kind,agent_version_id,status) VALUES ('badattempt','re','@atm-repair',2,1,'repair','av','RUNNING')")
+rejects("repair runtime requires designated attempt","UPDATE step_runs SET runtime_kind='pi',session_id='bad-attempt-session' WHERE id='badattempt'")
+execute("UPDATE step_runs SET runtime_kind='pi',session_id='repair-session' WHERE id='rs'")
+rejects("repair cannot pass before launch and stop proof","UPDATE step_runs SET status='PASSED' WHERE id='rs'")
+execute("UPDATE step_runs SET launch_intent=1,stopped_confirmed=0 WHERE id='rs'")
+rejects("repair cannot fail before stop proof","UPDATE step_runs SET status='FAILED' WHERE id='rs'")
+execute("UPDATE step_runs SET runtime_identity_json=? WHERE id='rs'",('{"pid":123,"processGroup":123}',))
+execute("UPDATE step_runs SET stopped_confirmed=1,status='PASSED' WHERE id='rs'")
+print("PASS: exact synthetic repair runtime reserves and settles with proof")
 db.commit()
 assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 assert db.execute("PRAGMA integrity_check").fetchone()[0] == 'ok'

@@ -50,7 +50,7 @@ pub struct Claim {
 fn utc(now: DateTime<Utc>) -> String {
     now.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
-async fn capacity(tx: &mut Transaction<'_, Sqlite>) -> Result<bool> {
+pub(crate) async fn capacity(tx: &mut Transaction<'_, Sqlite>) -> Result<bool> {
     let raw: String = sqlx::query_scalar("SELECT value_json FROM settings WHERE key='general'")
         .fetch_one(&mut **tx)
         .await?;
@@ -449,6 +449,7 @@ impl Database {
             )
             .await?;
         }
+        sqlx::query("UPDATE executions SET coordinator_released=1 WHERE status IN ('BLOCKED','AWAITING_ACCEPTANCE') AND stopped_confirmed=1 AND coordinator_released=0").execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }

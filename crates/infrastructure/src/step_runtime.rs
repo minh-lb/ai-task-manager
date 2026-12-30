@@ -35,6 +35,7 @@ struct StepContext {
     agent: MaterialAgent,
     provider: MaterialProvider,
     session_id: String,
+    repair_context: Option<serde_json::Value>,
 }
 impl Database {
     async fn reserve_agent_step(
@@ -48,18 +49,29 @@ impl Database {
         let auth = authorize_execution(&mut tx, execution, claim)
             .await
             .map_err(|_| CatalogError::GoalStale)?;
-        let row = sqlx::query("SELECT step_id,agent_version_id FROM step_runs WHERE id=? AND execution_id=? AND kind='agent' AND status='RUNNING' AND runtime_kind='none' AND session_id IS NULL")
+        let row = sqlx::query("SELECT step_id,agent_version_id,kind FROM step_runs WHERE id=? AND execution_id=? AND kind IN ('agent','repair') AND status='RUNNING' AND runtime_kind='none' AND session_id IS NULL")
             .bind(step).bind(execution).fetch_optional(&mut *tx).await?.ok_or(CatalogError::InUse)?;
         let step_id: String = row.try_get("step_id")?;
         let agent_id: String = row.try_get("agent_version_id")?;
-        let approved_step = auth
-            .envelope
-            .execution
-            .steps
-            .iter()
-            .find(|s| s.id == step_id && s.agent_version_id.as_deref() == Some(&agent_id))
-            .cloned()
-            .ok_or(CatalogError::GoalStale)?;
+        let repair = row.try_get::<String, _>("kind")? == "repair";
+        let approved_step = if repair {
+            crate::repair::approved_repair_step(
+                &mut tx,
+                execution,
+                claim,
+                step,
+                &auth.envelope.execution,
+            )
+            .await?
+        } else {
+            auth.envelope
+                .execution
+                .steps
+                .iter()
+                .find(|s| s.id == step_id && s.agent_version_id.as_deref() == Some(&agent_id))
+                .cloned()
+                .ok_or(CatalogError::GoalStale)?
+        };
         let agent = auth
             .envelope
             .execution
@@ -86,11 +98,17 @@ impl Database {
             return Err(CatalogError::InUse);
         }
         let session_id = catalog::id();
-        let n = sqlx::query("UPDATE step_runs SET runtime_kind='pi',session_id=? WHERE id=? AND execution_id=? AND status='RUNNING' AND runtime_kind='none' AND session_id IS NULL")
+        let n = sqlx::query("UPDATE step_runs SET runtime_kind='pi',session_id=?,mutation_baseline=(SELECT broker_mutations FROM executions WHERE id=step_runs.execution_id) WHERE id=? AND execution_id=? AND status='RUNNING' AND runtime_kind='none' AND session_id IS NULL")
             .bind(&session_id).bind(step).bind(execution).execute(&mut *tx).await?.rows_affected();
         if n != 1 {
             return Err(CatalogError::InUse);
         }
+        let repair_context = if repair {
+            let raw:String=sqlx::query_scalar("SELECT pending_repair_json FROM executions WHERE id=? AND claim_token=? AND status='FIXING'").bind(execution).bind(claim).fetch_one(&mut *tx).await?;
+            Some(serde_json::from_str(&raw)?)
+        } else {
+            None
+        };
         tx.commit().await?;
         Ok(StepContext {
             envelope: auth.envelope,
@@ -98,6 +116,7 @@ impl Database {
             agent,
             provider,
             session_id,
+            repair_context,
         })
     }
     pub(crate) async fn pi_step_active(
@@ -180,8 +199,10 @@ impl Database {
             skills.push(content);
         }
         let input = json!({"approvedGoal":ctx.envelope.goal,"instructions":ctx.envelope.instructions,"repositories":repos,
-            "agentGuidance":ctx.agent.system_prompt,"trustedSkillGuidance":skills,"stepId":ctx.step.id});
-        let role = if ctx.agent.tool_policy_id == TESTER_POLICY {
+            "agentGuidance":ctx.agent.system_prompt,"trustedSkillGuidance":skills,"stepId":ctx.step.id,"repairContext":ctx.repair_context});
+        let role = if ctx.repair_context.is_some() {
+            "Correct the identified verified failure within approved scope; use scoped typed file tools only. Do not weaken tests, criteria or checks. Every approved step will be re-run after this repair."
+        } else if ctx.agent.tool_policy_id == TESTER_POLICY {
             "Run approved check IDs with atm_run_check; only actual recorded check results count. Never use a shell tool."
         } else if ctx.agent.tool_policy_id == REVIEWER_POLICY {
             crate::review_evidence::PROMPT

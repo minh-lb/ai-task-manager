@@ -257,7 +257,12 @@ impl Database {
                 remaining(r.deadline)?.min(Duration::from_secs(30)),
             )
             .await
-            .map_err(rpc_error)?;
+            .map_err(|e| match e {
+                RpcError::Transport | RpcError::UnexpectedExit | RpcError::Timeout => {
+                    "PREPROMPT_TRANSPORT_TRANSIENT"
+                }
+                _ => rpc_error(e),
+            })?;
         if !r.authority.active(self).await {
             return Err("PROPOSAL_CANCELLED");
         }

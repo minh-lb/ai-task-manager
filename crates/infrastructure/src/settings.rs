@@ -55,6 +55,34 @@ impl Database {
         .execute(&mut *tx)
         .await?;
         catalog::record(&mut tx, SETTINGS_ID, "settings.updated", old.revision + 1).await?;
+        if input.settings.max_fix_rounds < old.settings.max_fix_rounds {
+            // A lower operator-wide limit may make a queued repair ineligible.
+            // Retire only the known-stopped intent, never its workspace, lock or history.
+            let exhausted = sqlx::query("SELECT id,task_id,revision FROM executions WHERE status='BLOCKED' AND stopped_confirmed=1 AND failure_reason='WAITING_FOR_SLOT' AND pending_repair_json IS NOT NULL AND fix_rounds>=?")
+                .bind(input.settings.max_fix_rounds).fetch_all(&mut *tx).await?;
+            for row in exhausted {
+                let id: String = row.try_get("id")?;
+                let task_id: String = row.try_get("task_id")?;
+                let revision: i64 = row.try_get("revision")?;
+                let now = catalog::now();
+                sqlx::query("UPDATE executions SET pending_repair_json=NULL,failure_reason='REPAIR_BUDGET_EXHAUSTED',revision=revision+1,updated_at=? WHERE id=? AND status='BLOCKED' AND stopped_confirmed=1 AND revision=?")
+                    .bind(&now).bind(&id).bind(revision).execute(&mut *tx).await?;
+                let n=sqlx::query("UPDATE tasks SET revision=revision+1,updated_at=? WHERE id=? AND status='BLOCKED'")
+                    .bind(&now).bind(&task_id).execute(&mut *tx).await?.rows_affected();
+                if n != 1 {
+                    return Err(CatalogError::InUse);
+                }
+                crate::scheduler::execution_record(
+                    &mut tx,
+                    &task_id,
+                    &id,
+                    revision + 1,
+                    "execution.repair_budget_exhausted",
+                    serde_json::json!({"reason":"GENERAL_LIMIT_REDUCED","locksRetained":true}),
+                )
+                .await?;
+            }
+        }
         let response = general(&mut tx).await?;
         tx.commit().await?;
         Ok(response)

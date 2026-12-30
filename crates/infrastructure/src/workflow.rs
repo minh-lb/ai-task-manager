@@ -25,6 +25,7 @@ pub struct StartedStep {
 pub enum StepAdvance {
     Started(StartedStep),
     Busy,
+    Wait(std::time::Duration),
     Blocked,
 }
 fn kind(k: StepKind) -> &'static str {
@@ -36,7 +37,7 @@ fn kind(k: StepKind) -> &'static str {
 }
 /// Reuse the definition validator, then choose a stable topological ordering with
 /// the final gate last, including optional branches not ancestors of the gate.
-fn ordered_steps(material: &MaterialExecution) -> Result<Vec<&MaterialStep>> {
+pub(crate) fn ordered_steps(material: &MaterialExecution) -> Result<Vec<&MaterialStep>> {
     let mut specification = WorkflowSpec {
         name: "Approved execution".into(),
         steps: material
@@ -133,8 +134,9 @@ impl Database {
             .await
             .map_err(|_| CatalogError::GoalStale)?;
         let plan = ordered_steps(&authority.envelope.execution)?;
-        let rows = sqlx::query("SELECT id,step_id,kind,agent_version_id,status,attempt,fix_round FROM step_runs WHERE execution_id=?")
-            .bind(execution).fetch_all(&mut *tx).await?;
+        let round:i64=sqlx::query_scalar("SELECT fix_rounds FROM executions WHERE id=? AND claim_token=? AND status IN ('RUNNING','VERIFYING') AND pending_repair_json IS NULL").bind(execution).bind(claim).fetch_one(&mut *tx).await?;
+        let rows = sqlx::query("SELECT s.id,s.step_id,s.kind,s.agent_version_id,s.status,s.attempt,s.fix_round,s.retry_not_before FROM step_runs s WHERE s.execution_id=? AND s.fix_round=? AND s.kind!='repair' AND NOT EXISTS(SELECT 1 FROM step_runs n WHERE n.execution_id=s.execution_id AND n.fix_round=s.fix_round AND n.step_id=s.step_id AND n.attempt>s.attempt)")
+            .bind(execution).bind(round).fetch_all(&mut *tx).await?;
         if rows.len() != plan.len() {
             return Err(CatalogError::Invalid);
         }
@@ -147,14 +149,15 @@ impl Database {
                 .ok_or(CatalogError::Invalid)?;
             if row.try_get::<String, _>("kind")? != kind(step.kind)
                 || row.try_get::<Option<String>, _>("agent_version_id")? != step.agent_version_id
-                || row.try_get::<i64, _>("attempt")? != 1
-                || row.try_get::<i64, _>("fix_round")? != 0
+                || row.try_get::<i64, _>("attempt")? < 1
+                || row.try_get::<i64, _>("fix_round")? != round
                 || states
                     .insert(
                         step_id,
                         (
                             row.try_get::<String, _>("id")?,
                             row.try_get::<String, _>("status")?,
+                            row.try_get::<Option<String>, _>("retry_not_before")?,
                         ),
                     )
                     .is_some()
@@ -162,11 +165,20 @@ impl Database {
                 return Err(CatalogError::Invalid);
             }
         }
-        match states
+        let running: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM step_runs WHERE execution_id=? AND status='RUNNING'",
+        )
+        .bind(execution)
+        .fetch_one(&mut *tx)
+        .await?;
+        let current_running = states
             .values()
-            .filter(|(_, status)| status == "RUNNING")
-            .count()
-        {
+            .filter(|(_, status, _)| status == "RUNNING")
+            .count();
+        if running != current_running as i64 {
+            return Err(CatalogError::InUse);
+        }
+        match current_running {
             0 => {}
             1 => return Ok(StepAdvance::Busy),
             _ => return Err(CatalogError::Invalid),
@@ -174,7 +186,8 @@ impl Database {
         let now = catalog::now();
         let mut skipped = Vec::new();
         for step in plan {
-            let (id, status) = states.get(&step.id).ok_or(CatalogError::Invalid)?.clone();
+            let (id, status, not_before) =
+                states.get(&step.id).ok_or(CatalogError::Invalid)?.clone();
             if status == "PASSED" {
                 continue;
             }
@@ -187,7 +200,7 @@ impl Database {
             if step
                 .depends_on
                 .iter()
-                .any(|d| states.get(d).is_none_or(|(_, state)| state != "PASSED"))
+                .any(|d| states.get(d).is_none_or(|(_, state, _)| state != "PASSED"))
             {
                 if step.required {
                     return Ok(StepAdvance::Blocked);
@@ -197,6 +210,17 @@ impl Database {
                 states.get_mut(&step.id).ok_or(CatalogError::Invalid)?.1 = "SKIPPED".into();
                 skipped.push(step.id.clone());
                 continue;
+            }
+            if let Some(deadline) = not_before {
+                let until = chrono::DateTime::parse_from_rfc3339(&deadline)
+                    .map_err(|_| CatalogError::Invalid)?;
+                if let Ok(wait) = (until.with_timezone(&chrono::Utc) - chrono::Utc::now()).to_std()
+                    && !wait.is_zero()
+                {
+                    return Ok(StepAdvance::Wait(
+                        wait.min(std::time::Duration::from_secs(1)),
+                    ));
+                }
             }
             let status = if step.kind == StepKind::VerifyGoal {
                 "VERIFYING"
