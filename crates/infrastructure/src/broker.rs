@@ -257,6 +257,26 @@ async fn authorize(
         envelope,
     })
 }
+/// Manager-only read authority for an exact approved Reviewer step.
+pub(crate) async fn authorize_reviewer(
+    tx: &mut Transaction<'_, Sqlite>,
+    execution: &str,
+    claim: &str,
+    step: &str,
+) -> Result<ExecutionAuthority> {
+    let a = authorize(tx, execution, claim, step).await?;
+    if a.binding.policy_id != atm_application::definitions::REVIEWER_POLICY
+        || a.policy.write_approved_scope
+        || a.policy.approved_checks
+    {
+        return Err(BrokerError::ScopeDenied);
+    }
+    Ok(ExecutionAuthority {
+        task_id: a.binding.task_id,
+        goal_hash: a.binding.goal_hash,
+        envelope: a.envelope,
+    })
+}
 pub(crate) async fn repository(
     tx: &mut Transaction<'_, Sqlite>,
     envelope: &GoalEnvelope,
@@ -496,6 +516,27 @@ pub(crate) async fn authorize_check(
                     && s.agent_version_id.is_none()
                     && s.check_ids.iter().any(|c| c == check)
             })
+        {
+            return Err(BrokerError::ScopeDenied);
+        }
+    } else if kind == "verify_goal" {
+        let state: String =
+            sqlx::query_scalar("SELECT status FROM executions WHERE id=? AND claim_token=?")
+                .bind(execution)
+                .bind(claim)
+                .fetch_one(&mut **tx)
+                .await?;
+        if state != "VERIFYING"
+            || agent.is_some()
+            || !auth
+                .envelope
+                .execution
+                .steps
+                .iter()
+                .any(|s| s.id == step_id && s.kind == StepKind::VerifyGoal && s.required)
+            || !crate::verification::required_checks(&auth.envelope)
+                .iter()
+                .any(|s| s.id == check)
         {
             return Err(BrokerError::ScopeDenied);
         }

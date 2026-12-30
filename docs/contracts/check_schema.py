@@ -122,6 +122,18 @@ rejects("terminal check cannot become success","UPDATE step_runs SET status='PAS
 execute("UPDATE executions SET coordinator_token='coord' WHERE id='e'")
 rejects("coordinator reservation immutable","UPDATE executions SET coordinator_token='foreign' WHERE id='e'")
 rejects("coordinator reservation not reset","UPDATE executions SET coordinator_token=NULL WHERE id='e'")
+execute("INSERT INTO execution_repositories(execution_id,repository_id,canonical_path,common_dir_key,source_branch,base_commit,working_branch,workspace_path,provisioning_status) VALUES('e','r1','/repo1','/repo1/.git','main','base','atm/e/r1','/data/workspaces/e/r1','PENDING')")
+rejects("baseline cannot precede provision", "UPDATE execution_repositories SET base_manifest_json='{}',base_manifest_hash=? WHERE execution_id='e'",(digest,))
+execute("UPDATE execution_repositories SET provisioning_status='CREATED',base_manifest_json='{}',base_manifest_hash=? WHERE execution_id='e'",(digest,))
+rejects("baseline hash immutable", "UPDATE execution_repositories SET base_manifest_hash=? WHERE execution_id='e'",("b"*64,))
+rejects("baseline cannot be reset","UPDATE execution_repositories SET base_manifest_json=NULL,base_manifest_hash=NULL WHERE execution_id='e'")
+execute("INSERT INTO artifacts(id,execution_id,relative_path,sha256,byte_size,media_type,created_at) VALUES('ar','e','e/ar.json',?,2,'application/json',?)",(digest,now))
+execute("INSERT INTO evidence(id,execution_id,step_run_id,goal_id,goal_hash,workspace_digest,artifact_id,type,result,source,metadata_json,created_at) VALUES('ev','e','sr','g',?,?,'ar','diff','pass','trusted_scope_verifier','{}',?)",(digest,digest,now))
+rejects("artifact metadata immutable","UPDATE artifacts SET sha256=? WHERE id='ar'",("b"*64,))
+rejects("evidence result immutable","UPDATE evidence SET result='fail' WHERE id='ev'")
+rejects("evidence cannot be deleted","DELETE FROM evidence WHERE id='ev'")
+execute("INSERT INTO criterion_evidence VALUES('g','c1','ev')")
+rejects("criterion evidence cannot be deleted","DELETE FROM criterion_evidence WHERE evidence_id='ev'")
 db.commit()
 assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 assert db.execute("PRAGMA integrity_check").fetchone()[0] == 'ok'

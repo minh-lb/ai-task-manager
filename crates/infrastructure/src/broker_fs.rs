@@ -399,8 +399,8 @@ fn read_leaf(dir: &OwnedFd, name: &str) -> Result<(FileData, Stat)> {
 
 // Internal check snapshot reader, under the manager gate. Unlike model reads it
 // streams up to the aggregate workspace limit without exporting host paths.
-#[derive(Debug, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ManifestEntry {
     pub repository_id: String,
     pub path: String,
@@ -411,23 +411,41 @@ pub(crate) struct ManifestEntry {
 pub(crate) struct SnapshotBudget {
     pub entries: Vec<ManifestEntry>,
     pub bytes: u64,
+    metadata: usize,
 }
 impl SnapshotBudget {
     pub(crate) fn new() -> Self {
         Self {
             entries: vec![],
             bytes: 0,
+            metadata: 0,
         }
     }
     fn push(&mut self, entry: ManifestEntry) -> Result<()> {
         if self.entries.len() >= 100_000 {
             return Err(BrokerError::LimitExceeded);
         }
+        self.metadata = self
+            .metadata
+            .checked_add(entry.path.len() + entry.repository_id.len() + 160)
+            .filter(|n| *n <= 64 * 1024 * 1024)
+            .ok_or(BrokerError::LimitExceeded)?;
         self.entries.push(entry);
         Ok(())
     }
 }
 impl ScopedRoot {
+    /// Full raw candidate fingerprint; skip only a manager-validated root .git pointer.
+    pub(crate) fn candidate_manifest(&self, repo: &str, budget: &mut SnapshotBudget) -> Result<()> {
+        budget.push(ManifestEntry {
+            repository_id: repo.into(),
+            path: ".".into(),
+            mode: "040000".into(),
+            bytes: 0,
+            sha256: None,
+        })?;
+        self.copy_dir(&self.root, repo, ".", None, budget, (0, true))
+    }
     pub(crate) fn snapshot(
         &self,
         repo: &str,

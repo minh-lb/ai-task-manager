@@ -1192,6 +1192,14 @@ async fn approved_check_claim_fixture(
     script: &str,
     timeout: i64,
 ) -> (atm_infrastructure::scheduler::Claim, String, String) {
+    approved_check_claim_with_criterion(f, script, timeout, None).await
+}
+async fn approved_check_claim_with_criterion(
+    f: &Fixture,
+    script: &str,
+    timeout: i64,
+    final_only: Option<&str>,
+) -> (atm_infrastructure::scheduler::Claim, String, String) {
     use atm_application::{
         catalog::{CheckInput, PatchRepository},
         definitions::{OnFail, RetryPolicy, StepKind, WorkflowSpec, WorkflowStep},
@@ -1225,7 +1233,9 @@ async fn approved_check_claim_fixture(
                     },
                     CheckInput {
                         id: None,
-                        argv: vec!["true".into()],
+                        argv: final_only
+                            .map(|script| vec!["sh".into(), "-c".into(), script.into()])
+                            .unwrap_or_else(|| vec!["true".into()]),
                         cwd_relative: "src".into(),
                         timeout_seconds: 10,
                         expected_exit_code: 0,
@@ -1308,6 +1318,17 @@ async fn approved_check_claim_fixture(
     }
     let mut goal = f.db.get_goal_version(&t.id, 1).await.unwrap().envelope.goal;
     goal.constraints = vec![];
+    if final_only.is_some() {
+        goal.acceptance_criteria
+            .push(atm_application::goals::Criterion {
+                id: "final-check".into(),
+                description: "Verify final candidate".into(),
+                expected: "Exit zero".into(),
+                method: atm_application::goals::CriterionMethod::Command,
+                required: true,
+                check_ids: vec![check.clone(), other.clone()],
+            });
+    }
     for scope in &mut goal.scope {
         scope.allowed_prefixes = vec!["src".into()]
     }
@@ -3098,12 +3119,22 @@ async fn coordinator_check_only_real_runner_never_completes_without_verifier() {
     use atm_application::tasks::{TaskCommand, TaskStatus};
     use atm_infrastructure::coordinator::ExecutionOutcome;
     let f = Fixture::new().await;
-    let (c, _, _) = approved_check_claim_fixture(&f, "test -f ok", 60).await;
+    let (c, _, _) = approved_check_claim_with_criterion(&f, "test -f ok", 60, Some("true")).await;
     let task_id = c.task_id.clone();
     let result = f.db.execute_claim(c).await.unwrap();
     if std::env::var("ATM_TEST_DOCKER").as_deref() == Ok("1") {
         assert_eq!(result, ExecutionOutcome::Blocked);
-        assert_eq!(count(&f.db,"SELECT count(*) FROM sandbox_jobs WHERE status='FINISHED' AND exit_code=0 AND stopped_confirmed=1").await,1);
+        assert_eq!(count(&f.db,"SELECT count(*) FROM sandbox_jobs WHERE status='FINISHED' AND exit_code=0 AND stopped_confirmed=1").await,3);
+        assert_eq!(count(&f.db, "SELECT count(*) FROM evidence WHERE type='command' AND result='pass' AND source='trusted_verifier'").await,2);
+        assert_eq!(
+            count(
+                &f.db,
+                "SELECT count(*) FROM criterion_evidence WHERE criterion_id='final-check'"
+            )
+            .await,
+            2
+        );
+        assert_eq!(count(&f.db, "SELECT count(*) FROM executions WHERE candidate_digest IS NOT NULL AND workspace_digest IS NOT NULL").await,1);
         assert_eq!(
             count(
                 &f.db,
@@ -3293,4 +3324,391 @@ async fn coordinator_unknown_agent_identity_retains_lock_after_stop() {
         .await
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn verifier_manifest_covers_ignored_modes_and_rejects_out_of_scope() {
+    use atm_infrastructure::{broker::WriteExpectation, workflow::StepAdvance};
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new().await;
+    let (c, step) = broker_fixture(&f, 0, DEVELOPER_POLICY, "src").await;
+    let root = &c.repositories[0].workspace_path;
+    let rid = &f.repos[0];
+    let b =
+        f.db.open_tool_broker(&c.id, &c.claim_token, &step)
+            .await
+            .unwrap();
+    let file = b.read(rid, "src/file").await.unwrap();
+    b.write(
+        rid,
+        "src/file",
+        b"updated".to_vec(),
+        WriteExpectation::Sha256(file.sha256),
+    )
+    .await
+    .unwrap();
+    b.write(rid, "src/new", b"new".to_vec(), WriteExpectation::Absent)
+        .await
+        .unwrap();
+    b.write(
+        rid,
+        "src/.gitignore",
+        b"ignored.tmp\n".to_vec(),
+        WriteExpectation::Absent,
+    )
+    .await
+    .unwrap();
+    b.write(
+        rid,
+        "src/ignored.tmp",
+        b"ignored but in digest".to_vec(),
+        WriteExpectation::Absent,
+    )
+    .await
+    .unwrap();
+    // Seed previous step only to test the trusted verifier, not a fake production inference.
+    sqlx::query("UPDATE step_runs SET status='PASSED' WHERE id=?")
+        .bind(&step)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    let verify = atm_domain::Id::new().to_string();
+    sqlx::query("INSERT INTO step_runs(id,execution_id,step_id,attempt,kind,status) VALUES(?,?,'verify_goal',1,'verify_goal','PENDING')").bind(&verify).bind(&c.id).execute(f.db.pool()).await.unwrap();
+    let StepAdvance::Started(gate) = f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap()
+    else {
+        panic!("verify expected")
+    };
+    assert_eq!(gate.id, verify);
+    let first =
+        f.db.collect_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .unwrap();
+    assert_eq!(
+        first.workspace_digest,
+        f.db.collect_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .unwrap()
+            .workspace_digest
+    );
+    for p in ["src/new", "src/file", "src/ignored.tmp"] {
+        assert!(first.changes.iter().any(|v| v.path == p));
+    }
+    let recorded =
+        f.db.record_candidate_manifest(&c.id, &c.claim_token, &verify)
+            .await
+            .unwrap();
+    assert_eq!(recorded.workspace_digest, first.workspace_digest);
+    let ar: (String, String, i64) =
+        sqlx::query_as("SELECT relative_path,sha256,byte_size FROM artifacts WHERE id=?")
+            .bind(&recorded.artifact_id)
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+    let bytes = std::fs::read(f.dir.path().join("artifacts").join(&ar.0)).unwrap();
+    assert_eq!(atm_application::definitions::text_hash(&bytes), ar.1);
+    assert_eq!(bytes.len() as i64, ar.2);
+    assert!(
+        !String::from_utf8(bytes)
+            .unwrap()
+            .contains("ignored but in digest")
+    );
+    assert_eq!(
+        count(&f.db, "SELECT count(*) FROM criterion_evidence").await,
+        0
+    );
+    assert!(
+        sqlx::query("UPDATE execution_repositories SET base_manifest_hash=? WHERE execution_id=?")
+            .bind("b".repeat(64))
+            .bind(&c.id)
+            .execute(f.db.pool())
+            .await
+            .is_err()
+    );
+    std::fs::set_permissions(root.join("src/new"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_ne!(
+        f.db.collect_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .unwrap()
+            .workspace_digest,
+        first.workspace_digest
+    );
+    std::fs::write(root.join("src2/untracked"), "outside").unwrap();
+    std::fs::set_permissions(
+        root.join("src2/untracked"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    assert!(
+        f.db.collect_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .is_err()
+    );
+    std::fs::remove_file(root.join("src2/untracked")).unwrap();
+    let pointer = std::fs::read(root.join(".git")).unwrap();
+    std::fs::write(root.join(".git"), "gitdir: /tmp/unapproved\n").unwrap();
+    assert!(
+        f.db.collect_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .is_err()
+    );
+    std::fs::write(root.join(".git"), pointer).unwrap();
+    std::os::unix::fs::symlink("../src2/secret", root.join("src/link")).unwrap();
+    assert!(
+        f.db.collect_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM executions WHERE status='COMPLETED'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 1);
+    assert_eq!(
+        std::fs::read(f.temp.path().join("repo0/src/file")).unwrap(),
+        b"original"
+    );
+}
+#[tokio::test]
+async fn verifier_manifest_compares_all_repos_to_pinned_raw_base() {
+    use atm_infrastructure::workflow::StepAdvance;
+    let f = Fixture::new().await;
+    let (c, first, _, _) = check_fixture(&f, "true", 60).await;
+    sqlx::query("UPDATE step_runs SET status='PASSED' WHERE id=?")
+        .bind(&first)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    let verify = atm_domain::Id::new().to_string();
+    sqlx::query("INSERT INTO step_runs(id,execution_id,step_id,attempt,kind,status) VALUES(?,?,'verify',1,'verify_goal','PENDING')").bind(&verify).bind(&c.id).execute(f.db.pool()).await.unwrap();
+    let StepAdvance::Started(gate) = f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap()
+    else {
+        panic!("verify")
+    };
+    assert_eq!(gate.id, verify);
+    let original =
+        f.db.collect_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .unwrap();
+    assert!(original.changes.is_empty());
+    for repo in &c.repositories {
+        std::fs::write(
+            repo.workspace_path.join("src/ok"),
+            format!("changed-{}", repo.repository_id),
+        )
+        .unwrap();
+    }
+    let source = f.temp.path().join("repo0");
+    std::fs::write(source.join("src/ok"), "source-only").unwrap();
+    git(&source, &["add", "."]);
+    commit(&source, "source drift");
+    let changed =
+        f.db.collect_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .unwrap();
+    assert_eq!(changed.changes.len(), 2);
+    assert_ne!(changed.workspace_digest, original.workspace_digest);
+    std::fs::remove_file(c.repositories[0].workspace_path.join("src/ok")).unwrap();
+    assert!(
+        f.db.collect_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .unwrap()
+            .changes
+            .iter()
+            .any(|v| v.kind == "deleted")
+    );
+}
+
+#[tokio::test]
+async fn final_verifier_required_criterion_failure_is_not_completion() {
+    use atm_infrastructure::coordinator::ExecutionOutcome;
+    let f = Fixture::new().await;
+    let (c, _, _) = approved_check_claim_with_criterion(&f, "true", 60, Some("exit 7")).await;
+    let outcome = f.db.execute_claim(c).await.unwrap();
+    if std::env::var("ATM_TEST_DOCKER").as_deref() == Ok("1") {
+        assert_eq!(outcome, ExecutionOutcome::Blocked);
+        assert_eq!(count(&f.db,"SELECT count(*) FROM evidence WHERE type='command' AND result='fail' AND source='trusted_verifier'").await,1);
+        assert_eq!(count(&f.db,"SELECT count(*) FROM sandbox_jobs WHERE status='FINISHED' AND exit_code=7 AND stopped_confirmed=1").await,1);
+        assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+    } else {
+        assert!(matches!(
+            outcome,
+            ExecutionOutcome::Blocked | ExecutionOutcome::Failed
+        ));
+    }
+    assert_eq!(count(&f.db,"SELECT count(*) FROM executions WHERE candidate_digest IS NOT NULL OR status='COMPLETED'").await,0);
+}
+
+#[tokio::test]
+async fn final_verifier_scope_can_snapshot_only_required_check_ids() {
+    use atm_infrastructure::workflow::StepAdvance;
+    let f = Fixture::new().await;
+    let (c, first, required, optional) = check_fixture(&f, "true", 60).await;
+    sqlx::query("UPDATE step_runs SET status='PASSED' WHERE id=?")
+        .bind(&first)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    let verify = atm_domain::Id::new().to_string();
+    sqlx::query("INSERT INTO step_runs(id,execution_id,step_id,attempt,kind,status) VALUES(?,?,'verify',1,'verify_goal','PENDING')")
+        .bind(&verify).bind(&c.id).execute(f.db.pool()).await.unwrap();
+    let StepAdvance::Started(gate) = f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap()
+    else {
+        panic!("verify")
+    };
+    assert_eq!(gate.id, verify);
+    let manifest =
+        f.db.record_candidate_manifest(&c.id, &c.claim_token, &verify)
+            .await
+            .unwrap();
+    assert!(
+        f.db.prepare_approved_check(&c.id, &c.claim_token, &verify, &optional)
+            .await
+            .is_err()
+    );
+    assert!(
+        f.db.prepare_approved_check(&c.id, "wrong", &verify, &required)
+            .await
+            .is_err()
+    );
+    let prepared =
+        f.db.prepare_approved_check(&c.id, &c.claim_token, &verify, &required)
+            .await
+            .unwrap();
+    assert!(
+        f.db.collect_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .is_err()
+    );
+    assert!(
+        f.db.request_cancel_sandbox_job(&c.id, &c.claim_token, &prepared.id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        f.db.collect_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .unwrap()
+            .workspace_digest,
+        manifest.workspace_digest
+    );
+    assert_eq!(
+        count(&f.db, "SELECT count(*) FROM evidence WHERE type='command'").await,
+        0
+    );
+    assert_eq!(count(&f.db,"SELECT count(*) FROM executions WHERE candidate_digest IS NOT NULL OR status='COMPLETED'").await,0);
+}
+
+#[tokio::test]
+async fn supervised_reviewer_structured_rpc_fixture_requires_real_scope_and_stop_proof() {
+    use atm_application::{
+        definitions::{REVIEWER_POLICY, text_hash},
+        settings::CredentialInput,
+    };
+    use atm_infrastructure::step_runtime::AgentStepResult;
+    use std::os::unix::fs::PermissionsExt;
+    for rationale in ["matches_criterion", "missing_test"] {
+        let f = Fixture::new().await;
+        let (c, step) = broker_fixture(&f, 0, REVIEWER_POLICY, "src").await;
+        let runtime = f.temp.path().join("review-test-runtime");
+        let pkg = runtime.join("node_modules/@earendil-works/pi-coding-agent");
+        std::fs::create_dir_all(pkg.join("dist/bundle")).unwrap();
+        std::fs::write(pkg.join("package.json"),r#"{"name":"@earendil-works/pi-coding-agent","version":"1.12.0","bin":{"pi":"dist/bundle/cli.js"}}"#).unwrap();
+        std::fs::write(pkg.join("dist/bundle/cli.js"), "// protocol fixture").unwrap();
+        std::fs::write(runtime.join("bridge.ts"), "// protocol fixture").unwrap();
+        let answer=serde_json::json!({"assessments":[{"criterionId":"manual","rationale":rationale,"references":[{"repositoryId":f.repos[0],"path":"src/file","sha256":text_hash(b"original")}]}]}).to_string();
+        // Test-only RPC process, never a provider. It is actually started,
+        // handshaken, awaited, and stopped through the production supervisor.
+        // Use POSIX shell builtins only. In particular, /usr/bin/python3 on
+        // macOS can be an Xcode launcher and is not safe for the 5s version probe.
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then printf 'v24.24.0\n'; exit 0; fi
+n=0
+while IFS= read -r line; do
+    n=$((n+1))
+    case "$n:$line" in
+        1:*'"id":"atm-1"'*'"type":"get_state"'*)
+            printf '%s\n' '{{"type":"response","id":"atm-1","command":"get_state","success":true,"data":{{"model":{{"provider":"openai","id":"gpt-5.2"}},"isStreaming":false,"isCompacting":false,"pendingMessageCount":0}}}}';;
+        2:*'"id":"atm-2"'*'"type":"prompt"'*)
+            printf '%s\n' '{{"type":"response","id":"atm-2","command":"prompt","success":true,"data":{{"disposition":"started"}}}}' '{{"type":"message_end","message":{{"role":"assistant","stopReason":"stop"}}}}' '{{"type":"agent_settled","aborted":false}}';;
+        3:*'"id":"atm-3"'*'"type":"get_state"'*)
+            printf '%s\n' '{{"type":"response","id":"atm-3","command":"get_state","success":true,"data":{{"model":{{"provider":"openai","id":"gpt-5.2"}},"isStreaming":false,"isCompacting":false,"pendingMessageCount":0}}}}';;
+        4:*'"id":"atm-4"'*'"type":"get_last_assistant_text"'*)
+            printf '%s\n' '{{"type":"response","id":"atm-4","command":"get_last_assistant_text","success":true,"data":{{"text":{}}}}}';;
+        *) exit 3;;
+    esac
+done
+"#,
+            serde_json::to_string(&answer).unwrap()
+        );
+        let node = runtime.join("node");
+        std::fs::write(&node, script).unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+        f.db.configure_pi_runtime(&node, &runtime).await.unwrap();
+        let provider: (String, i64) = sqlx::query_as("SELECT id,revision FROM providers LIMIT 1")
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+        f.db.set_provider_credential(
+            &provider.0,
+            CredentialInput {
+                revision: provider.1,
+                credential: "review-fixture-not-real-key".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let result =
+            f.db.run_agent_step(&c.id, &c.claim_token, &step)
+                .await
+                .unwrap();
+        let launched: i64 = sqlx::query_scalar("SELECT launch_intent FROM step_runs WHERE id=?")
+            .bind(&step)
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+        if std::env::var("ATM_TEST_PI_SOCKET").as_deref() == Ok("1") || launched == 1 {
+            assert_eq!(
+                result,
+                if rationale == "matches_criterion" {
+                    AgentStepResult::Passed
+                } else {
+                    AgentStepResult::Blocked
+                }
+            );
+            let row:(String,String,String)=sqlx::query_as("SELECT e.result,e.source,e.workspace_digest FROM evidence e WHERE e.step_run_id=? AND e.type='review'").bind(&step).fetch_one(f.db.pool()).await.unwrap();
+            assert_eq!(
+                row.0,
+                if rationale == "matches_criterion" {
+                    "pass"
+                } else {
+                    "fail"
+                }
+            );
+            assert_eq!(row.1, "structured_reviewer");
+            assert_eq!(row.2.len(), 64);
+        } else {
+            assert!(matches!(
+                result,
+                AgentStepResult::Failed | AgentStepResult::Blocked
+            ));
+            assert_eq!(
+                count(&f.db, "SELECT count(*) FROM evidence WHERE type='review'").await,
+                0
+            );
+        }
+        assert_eq!(
+            count(
+                &f.db,
+                "SELECT count(*) FROM executions WHERE status='COMPLETED'"
+            )
+            .await,
+            0
+        );
+        assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 1);
+    }
 }

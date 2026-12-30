@@ -1,10 +1,11 @@
 //! Trusted raw Git snapshot plumbing. Never execute source hooks, checkout filters or network helpers.
 //! Private worktree/common-dir remain manager-owned; no untrusted writer exists in this phase.
-use crate::{git, scheduler::ClaimedRepository};
+use crate::{broker_fs::ManifestEntry, git, scheduler::ClaimedRepository};
 use atm_application::{
     catalog::valid_relative,
     goals::{MaterialRepository, portable_alias},
 };
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
@@ -475,18 +476,17 @@ fn parse_tree(raw: &[u8], hash_len: usize) -> Result<Vec<Entry>> {
 const MANAGER_ATTRIBUTES: &[u8] = b"* -text -eol -working-tree-encoding -filter -ident\n";
 /// Verify a completed private workspace before permitting automatic pre-runtime rollback.
 /// Never trust a changed gitdir pointer, common-dir link, or unrecognized private config.
-pub(crate) async fn verify_clean(root: &OwnedDir, repo: &ClaimedRepository) -> Result<()> {
-    root.check()?;
-    let workspace = &repo.workspace_path;
+async fn verify_metadata(workspace: &Path, bare: &Path) -> Result<String> {
     private_meta(workspace)?;
-    let bare = root.path().join(format!("{}.git", repo.repository_id));
-    private_meta(&bare)?;
+    private_meta(bare)?;
     let p = workspace.join(".git");
     let meta = fs::symlink_metadata(&p).map_err(fs_err)?;
     if !meta.is_file() || meta.nlink() != 1 || meta.len() > 4096 {
         return Err(Failure::uncertain("WORKSPACE_CLEANUP_NEEDED"));
     }
-    let raw = fs::read_to_string(&p).map_err(fs_err)?;
+    let pointer = owned_metadata_bytes(&p, 4096)?;
+    let raw = std::str::from_utf8(&pointer)
+        .map_err(|_| Failure::uncertain("UNSAFE_WORKTREE_METADATA"))?;
     let gitdir = PathBuf::from(
         raw.strip_prefix("gitdir: ")
             .and_then(|s| s.strip_suffix('\n'))
@@ -502,7 +502,9 @@ pub(crate) async fn verify_clean(root: &OwnedDir, repo: &ClaimedRepository) -> R
     if !m.is_file() || m.nlink() != 1 || m.len() > 4096 {
         return Err(Failure::uncertain("WORKSPACE_CLEANUP_NEEDED"));
     }
-    let common_text = fs::read_to_string(&common).map_err(fs_err)?;
+    let common_bytes = owned_metadata_bytes(&common, 4096)?;
+    let common_text = std::str::from_utf8(&common_bytes)
+        .map_err(|_| Failure::uncertain("UNSAFE_WORKTREE_METADATA"))?;
     if gitdir
         .join(common_text.trim())
         .canonicalize()
@@ -513,7 +515,7 @@ pub(crate) async fn verify_clean(root: &OwnedDir, repo: &ClaimedRepository) -> R
     }
     no_symlink(&bare.join("config"), false)?;
     let raw = small(
-        &bare,
+        bare,
         &["config", "--local", "--no-includes", "--null", "--list"],
     )
     .await?;
@@ -542,10 +544,102 @@ pub(crate) async fn verify_clean(root: &OwnedDir, repo: &ClaimedRepository) -> R
     if !m.is_file()
         || m.nlink() != 1
         || m.len() != MANAGER_ATTRIBUTES.len() as u64
-        || fs::read(attrs).map_err(fs_err)? != MANAGER_ATTRIBUTES
+        || owned_metadata_bytes(&attrs, 4096)? != MANAGER_ATTRIBUTES
     {
         return Err(Failure::uncertain("WORKSPACE_CLEANUP_NEEDED"));
     }
+    Ok(atm_application::definitions::text_hash(&pointer))
+}
+fn owned_metadata_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(fs_err)?;
+    let meta = file.metadata().map_err(fs_err)?;
+    if !meta.is_file()
+        || meta.uid() != crate::effective_uid()
+        || meta.nlink() != 1
+        || meta.len() > limit
+    {
+        return Err(Failure::uncertain("UNSAFE_WORKTREE_METADATA"));
+    }
+    let mut data = Vec::new();
+    (&mut file)
+        .take(limit + 1)
+        .read_to_end(&mut data)
+        .map_err(fs_err)?;
+    let after = file.metadata().map_err(fs_err)?;
+    if data.len() as u64 != meta.len()
+        || after.len() != meta.len()
+        || after.mtime() != meta.mtime()
+        || after.mtime_nsec() != meta.mtime_nsec()
+        || after.ctime() != meta.ctime()
+        || after.ctime_nsec() != meta.ctime_nsec()
+    {
+        return Err(Failure::uncertain("UNSAFE_WORKTREE_METADATA"));
+    }
+    Ok(data)
+}
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct BaseManifest {
+    pub base_commit: String,
+    pub bare_key: String,
+    pub pointer_hash: String,
+    pub entries: Vec<ManifestEntry>,
+}
+pub(crate) async fn verify_runtime_metadata(
+    workspace: &Path,
+    bare: &Path,
+    baseline: &BaseManifest,
+) -> Result<()> {
+    if workspace_key(bare)? != baseline.bare_key
+        || verify_metadata(workspace, bare).await? != baseline.pointer_hash
+    {
+        return Err(Failure::uncertain("UNSAFE_WORKTREE_METADATA"));
+    }
+    let head = small(workspace, &["rev-parse", "HEAD"]).await?;
+    if head != format!("{}\n", baseline.base_commit).as_bytes() {
+        return Err(Failure::uncertain("BASE_COMMIT_MISMATCH"));
+    }
+    Ok(())
+}
+struct HashWriter {
+    file: tokio::fs::File,
+    hash: Sha256,
+}
+impl AsyncWrite for HashWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let result = std::pin::Pin::new(&mut self.file).poll_write(cx, bytes);
+        if let std::task::Poll::Ready(Ok(n)) = result {
+            self.hash.update(&bytes[..n]);
+        }
+        result
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.file).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.file).poll_shutdown(cx)
+    }
+}
+pub(crate) async fn verify_clean(root: &OwnedDir, repo: &ClaimedRepository) -> Result<()> {
+    root.check()?;
+    let workspace = &repo.workspace_path;
+    let bare = root.path().join(format!("{}.git", repo.repository_id));
+    verify_metadata(workspace, &bare).await?;
     let mut c = git_command(workspace)?;
     c.args([
         "status",
@@ -685,7 +779,7 @@ pub(crate) async fn materialize(
     root: &OwnedDir,
     repo: &ClaimedRepository,
     budget: &mut Budget,
-) -> Result<()> {
+) -> Result<BaseManifest> {
     root.check()?;
     let workspace = &repo.workspace_path;
     if workspace.parent() != Some(root.path())
@@ -727,6 +821,13 @@ pub(crate) async fn materialize(
     }
     small(workspace, &["read-tree", &repo.base_commit]).await?;
     let mut dirs = HashSet::new();
+    let mut entries = vec![ManifestEntry {
+        repository_id: repo.repository_id.clone(),
+        path: ".".into(),
+        mode: "040000".into(),
+        bytes: 0,
+        sha256: None,
+    }];
     for entry in tree {
         root.check()?;
         let path = workspace.join(&entry.path);
@@ -739,19 +840,49 @@ pub(crate) async fn materialize(
                     .mode(0o700)
                     .create(&parent)
                     .map_err(fs_err)?;
+                entries.push(ManifestEntry {
+                    repository_id: repo.repository_id.clone(),
+                    path: parent
+                        .strip_prefix(workspace)
+                        .map_err(|_| Failure::clean("INVALID_WORKSPACE_PATH"))?
+                        .to_str()
+                        .ok_or(Failure::clean("INVALID_WORKSPACE_PATH"))?
+                        .into(),
+                    mode: "040000".into(),
+                    bytes: 0,
+                    sha256: None,
+                });
             }
             private_meta(&parent)?;
         }
-        let mut file = tokio::fs::File::from_std(regular_new(&path, entry.mode)?);
+        let mut file = HashWriter {
+            file: tokio::fs::File::from_std(regular_new(&path, entry.mode)?),
+            hash: Sha256::new(),
+        };
         let mut c = git_command(&bare)?;
         c.args(["cat-file", "blob", &entry.oid]);
         if bounded(c, &mut file, entry.size).await? != entry.size {
             return Err(Failure::clean("TREE_BLOB_SIZE_MISMATCH"));
         }
         file.flush().await.map_err(fs_err)?;
-        let metadata = file.metadata().await.map_err(fs_err)?;
+        let metadata = file.file.metadata().await.map_err(fs_err)?;
         if !metadata.is_file() || metadata.nlink() != 1 {
             return Err(Failure::uncertain("UNSAFE_WORKTREE_FILE"));
+        }
+        entries.push(ManifestEntry {
+            repository_id: repo.repository_id.clone(),
+            path: entry.path,
+            mode: if entry.mode & 0o111 != 0 {
+                "100755"
+            } else {
+                "100644"
+            }
+            .into(),
+            bytes: entry.size,
+            sha256: Some(format!("{:x}", file.hash.finalize())),
+        });
+        if entries.len() > MAX_FILES {
+            return Err(Failure::clean("WORKSPACE_LIMIT_EXCEEDED"));
         }
     }
     let head = small(workspace, &["rev-parse", "HEAD"]).await?;
@@ -759,7 +890,13 @@ pub(crate) async fn materialize(
         return Err(Failure::clean("BASE_COMMIT_MISMATCH"));
     }
     verify_clean(root, repo).await?;
-    Ok(())
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(BaseManifest {
+        base_commit: repo.base_commit.clone(),
+        bare_key: workspace_key(&bare)?,
+        pointer_hash: verify_metadata(workspace, &bare).await?,
+        entries,
+    })
 }
 
 #[cfg(test)]
