@@ -38,3 +38,20 @@ export function executionRef(events: S["EventResponse"][], taskId: string) {
   const event=events.filter(e=>e.taskId===taskId&&e.executionId&&e.entityId===e.executionId&&e.type.startsWith("execution.")&&typeof e.revision==="number"&&e.revision>0).sort((a,b)=>b.seq-a.seq)[0];
   return event?{id:event.executionId!,revision:event.revision!,type:event.type}:undefined;
 }
+
+export type EventFrame = {type:"subscribed";highWater:number}|{type:"event";event:S["EventResponse"]}|{type:"ready"|"heartbeat";cursor:number}|{type:"resync_required"};
+const sequence=(v:unknown):v is number=>typeof v==="number"&&Number.isSafeInteger(v)&&v>=0;
+export function parseEventFrame(raw:string):EventFrame|null{
+  try{
+    const v=JSON.parse(raw);
+    if(v?.type==="subscribed"&&sequence(v.highWater))return v;
+    if((v?.type==="ready"||v?.type==="heartbeat")&&sequence(v.cursor))return v;
+    if(v?.type==="resync_required")return {type:"resync_required"};
+    if(v?.type==="event"&&sequence(v.event?.seq)&&v.event.seq>0&&typeof v.event.eventId==="string"&&typeof v.event.type==="string"&&typeof v.event.entityId==="string")return v;
+  }catch{/* malformed frames cause snapshot reconciliation */}
+  return null;
+}
+export function eventDisposition(last:number,next:number):"duplicate"|"accept"|"gap"{
+  if(next<=last)return "duplicate";
+  return next===last+1?"accept":"gap";
+}

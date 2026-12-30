@@ -35,3 +35,13 @@ test("execution reference ignores unrelated step revisions and stale/non-exact e
   assert.deepEqual(executionRef(events,"t"),{id:"e",revision:3,type:"execution.interrupted"});
   assert.equal(executionRef(events,"different"),undefined);
 });
+
+test("event frame validation and sequence decisions never synthesize task mutations", async()=>{
+  const {parseEventFrame,eventDisposition}=await import("../src/app/tasks/model.ts");
+  assert.equal(parseEventFrame('{"type":"run","status":"COMPLETED"}'),null);
+  assert.equal(parseEventFrame('{"type":"event","event":{"seq":"2"}}'),null);
+  assert.deepEqual(parseEventFrame('{"type":"resync_required"}'),{type:"resync_required"});
+  assert.equal(eventDisposition(5,5),"duplicate");
+  assert.equal(eventDisposition(5,6),"accept");
+  assert.equal(eventDisposition(5,8),"gap");
+});

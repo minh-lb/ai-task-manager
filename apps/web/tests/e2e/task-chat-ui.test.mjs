@@ -24,7 +24,7 @@ test("task wizard, real persisted Goal revisions, gated approval and read-only c
     const errors=[];
     page.on("pageerror",err=>errors.push(err.message));
     await page.goto(url);
-    await page.getByText("Local session ready",{exact:true}).waitFor();
+    await page.getByText(/Local session ready|Phiên cục bộ sẵn sàng/).waitFor();
     const request=async(method,path,body)=>{
       const result=await page.evaluate(async({method,path,body})=>{
         const s=await fetch("/api/v1/session").then(r=>r.json());
@@ -33,6 +33,8 @@ test("task wizard, real persisted Goal revisions, gated approval and read-only c
       },{method,path,body});
       assert.ok(result.status<300,method+" "+path+" "+JSON.stringify(result));return result.data;
     };
+    const prefs=await request("GET","/settings");
+    await request("PATCH","/settings",{revision:prefs.revision,settings:{...prefs.settings,locale:"en"}});
     const project=await request("POST","/projects",{name:"UI fixture"});
     const other=await request("POST","/projects",{name:"Unrelated"});
     const repoNames=["frontend","backend","unrelated"];
@@ -46,6 +48,7 @@ test("task wizard, real persisted Goal revisions, gated approval and read-only c
     await request("POST","/settings/providers/"+provider.id+"/credential",{revision:provider.revision,credential:"synthetic-only-fixture"});
     const agent=await request("POST","/agents",{name:"Developer fixture",providerId:provider.id,model:"gpt-5.2",systemPrompt:"Implement only the approved Goal.",skillVersionIds:[],toolPolicyId:"00000000-0000-4000-8000-000000000011",timeoutSeconds:600});
     await page.goto(new URL("/tasks/?projectId="+project.id+"&new=1",url).href);
+    await page.getByText("Local session ready",{exact:true}).waitFor();
     await page.getByRole("heading",{name:"Create task",exact:true}).waitFor();
     await page.getByLabel("Task title").fill("Browser fixture task");
     await page.getByLabel(/^frontend/).check();await page.getByLabel(/^backend/).check();

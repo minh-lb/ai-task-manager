@@ -20,7 +20,7 @@ export async function allPages<T>(path: string, signal?:AbortSignal):Promise<T[]
 }
 /** Refresh actual server snapshots, including after a transport outage.
  * HTTP polling is a fallback until the server WebSocket event transport is implemented. */
-export function useSnapshot<T>(load:(signal:AbortSignal)=>Promise<T>, interval=0) {
+export function useSnapshot<T>(load:(signal:AbortSignal)=>Promise<T>, interval=0,externalRevision=0) {
   const [state,setState]=useState<{data:T|null;error:string;loading:boolean}>({data:null,error:"",loading:true});
   const [refreshIndex,setRefreshIndex]=useState(0);
   const refresh=useCallback(()=>setRefreshIndex(n=>n+1),[]);
@@ -33,7 +33,7 @@ export function useSnapshot<T>(load:(signal:AbortSignal)=>Promise<T>, interval=0
     };
     void poll();
     return()=>{ctrl.abort();clearTimeout(timer);};
-  },[load,refreshIndex,interval]);
+  },[load,refreshIndex,interval,externalRevision]);
   return {...state,refresh};
 }
 
