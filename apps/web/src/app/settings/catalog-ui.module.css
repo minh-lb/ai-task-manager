@@ -1,0 +1,27 @@
+.surface { display:grid; gap:1rem; max-width:76rem; }
+.surface h1,.surface h2,.surface h3,.surface p { margin-block:0; }
+.heading,.toolbar,.actions { display:flex; align-items:center; gap:.65rem; flex-wrap:wrap; }
+.heading { justify-content:space-between; }
+.panel { border:1px solid #8886; border-radius:.6rem; padding:1rem; display:grid; gap:.9rem; min-width:0; }
+.surface button,.surface input,.surface select,.surface textarea,.linkButton { font:inherit; color:inherit; background:Canvas; border:1px solid #8888; padding:.55rem .7rem; border-radius:.35rem; }
+.surface button,.linkButton { cursor:pointer; }
+.surface button:disabled { opacity:.55; cursor:not-allowed; }
+.surface button:focus-visible,.surface input:focus-visible,.surface select:focus-visible,.surface textarea:focus-visible,.linkButton:focus-visible { outline:3px solid #1685f5; outline-offset:1px; }
+.surface button.primary { background:#1759af; color:white; border-color:#1759af; }
+.surface button[aria-pressed="true"] { font-weight:700; outline:2px solid #1685f5; }
+.linkButton { text-decoration:none; display:inline-block; }
+.form { display:grid; gap:.8rem; max-width:100%; }
+.form label { display:grid; gap:.35rem; }
+.form input:not([type=checkbox]),.form select,.form textarea { min-width:0; width:100%; box-sizing:border-box; }
+.form textarea { min-height:6rem; resize:vertical; }
+.form .check { display:flex; flex-wrap:wrap; align-items:center; gap:.4rem; }
+.columns { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(12rem,100%),1fr)); gap:.8rem; }
+.tablewrap { overflow-x:auto; }
+.table { border-collapse:collapse; width:100%; text-align:left; }
+.table th,.table td { padding:.8rem .6rem; border-bottom:1px solid #8884; vertical-align:top; overflow-wrap:anywhere; }
+.table td code { white-space:normal; }
+.error { border:1px solid #bf4848; padding:.65rem; border-radius:.4rem; color:inherit; overflow-wrap:anywhere; }
+.muted { opacity:.8; font-size:.9rem; }
+.details { border:1px solid #8886; padding:.75rem; border-radius:.35rem; display:grid; gap:.75rem; min-width:0; }
+.details legend { font-weight:600; }
+.pre { overflow-wrap:anywhere; white-space:pre-wrap; max-height:14rem; overflow:auto; }
