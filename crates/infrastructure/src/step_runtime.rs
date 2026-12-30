@@ -183,6 +183,8 @@ impl Database {
             "agentGuidance":ctx.agent.system_prompt,"trustedSkillGuidance":skills,"stepId":ctx.step.id});
         let role = if ctx.agent.tool_policy_id == TESTER_POLICY {
             "Run approved check IDs with atm_run_check; only actual recorded check results count. Never use a shell tool."
+        } else if ctx.agent.tool_policy_id == REVIEWER_POLICY {
+            crate::review_evidence::PROMPT
         } else if write {
             "Implement the approved work only with the scoped typed file tools. Use expected file hashes for changes."
         } else {
@@ -205,7 +207,53 @@ impl Database {
         step: &str,
     ) -> Result<AgentStepResult> {
         let ctx = self.reserve_agent_step(execution, claim, step).await?;
+        let before = if ctx.agent.tool_policy_id == REVIEWER_POLICY {
+            match self
+                .collect_with_authority(
+                    execution,
+                    claim,
+                    step,
+                    crate::candidate::ManifestAuthority::Reviewer {
+                        session: &ctx.session_id,
+                        after_stop: false,
+                    },
+                )
+                .await
+            {
+                Ok((manifest, _gate)) => Some(manifest),
+                Err(_) => {
+                    return self
+                        .finish_agent_step(
+                            execution,
+                            claim,
+                            step,
+                            &ctx.session_id,
+                            true,
+                            Some("REVIEW_EVIDENCE_REQUIRED"),
+                        )
+                        .await;
+                }
+            }
+        } else {
+            None
+        };
         let (run, drained) = self.execute_agent(execution, claim, step, &ctx).await;
+        let review_code = if let (Some(before), Ok(text)) = (&before, &run.outcome) {
+            if run.proof == ShutdownProof::Stopped && drained {
+                match self
+                    .record_reviewer_evidence(execution, claim, step, &ctx.session_id, before, text)
+                    .await
+                {
+                    Ok(true) => None,
+                    Ok(false) => Some("REVIEW_MATERIAL_FINDINGS"),
+                    Err(_) => Some("REVIEW_EVIDENCE_REQUIRED"),
+                }
+            } else {
+                Some("REVIEW_EVIDENCE_REQUIRED")
+            }
+        } else {
+            Some("REVIEW_EVIDENCE_REQUIRED")
+        };
         let tester_verified =
             if ctx.agent.tool_policy_id == TESTER_POLICY && run.outcome.is_ok() && drained {
                 self.tester_checks_verified(execution, claim, step, &ctx.envelope)
@@ -219,9 +267,7 @@ impl Database {
             Ok(_) if ctx.agent.tool_policy_id == TESTER_POLICY && !tester_verified => {
                 Some("TESTER_CHECK_EVIDENCE_REQUIRED")
             }
-            Ok(_) if ctx.agent.tool_policy_id == REVIEWER_POLICY => {
-                Some("REVIEW_EVIDENCE_REQUIRED")
-            }
+            Ok(_) if ctx.agent.tool_policy_id == REVIEWER_POLICY => review_code,
             Ok(_) => None,
             Err("PROPOSAL_CANCELLED") => Some("AGENT_CANCELLED"),
             Err("PROPOSAL_TIMEOUT") => Some("AGENT_TIMEOUT"),
@@ -404,7 +450,10 @@ impl Database {
                 "CANCELLED",
                 Some("AGENT_CANCELLED"),
             )
-        } else if code == Some("REVIEW_EVIDENCE_REQUIRED") {
+        } else if matches!(
+            code,
+            Some("REVIEW_EVIDENCE_REQUIRED" | "REVIEW_MATERIAL_FINDINGS")
+        ) {
             (AgentStepResult::Blocked, "BLOCKED", code)
         } else if let Some(code) = code {
             (AgentStepResult::Failed, "FAILED", Some(code))

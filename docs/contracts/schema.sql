@@ -135,6 +135,8 @@ CREATE TABLE execution_repositories (
   canonical_path TEXT NOT NULL, common_dir_key TEXT NOT NULL, source_branch TEXT NOT NULL,
   base_commit TEXT NOT NULL, working_branch TEXT NOT NULL, workspace_path TEXT NOT NULL UNIQUE, workspace_key TEXT,
   provisioning_status TEXT NOT NULL CHECK(provisioning_status IN ('PENDING','CREATED','FAILED','CLEANUP_NEEDED','REMOVED')),
+  base_manifest_json TEXT CHECK(base_manifest_json IS NULL OR json_valid(base_manifest_json)),
+  base_manifest_hash TEXT CHECK(base_manifest_hash IS NULL OR length(base_manifest_hash)=64),
   result_commit TEXT, diff_digest TEXT, PRIMARY KEY(execution_id,repository_id)
 );
 CREATE TABLE step_runs (
@@ -442,3 +444,26 @@ CREATE TRIGGER execution_coordinator_reservation BEFORE UPDATE OF coordinator_to
 WHEN (OLD.coordinator_token IS NOT NULL AND NEW.coordinator_token IS NOT OLD.coordinator_token)
  OR (OLD.coordinator_token IS NULL AND NEW.coordinator_token IS NOT NULL AND OLD.status NOT IN ('PREPARING','STOPPING'))
 BEGIN SELECT RAISE(ABORT,'execution coordinator reservation immutable'); END;
+
+CREATE TRIGGER repo_base_manifest_guard BEFORE UPDATE OF base_manifest_json,base_manifest_hash ON execution_repositories
+WHEN (NEW.base_manifest_json IS NULL)!=(NEW.base_manifest_hash IS NULL)
+ OR (OLD.base_manifest_json IS NOT NULL AND (NEW.base_manifest_json IS NOT OLD.base_manifest_json OR NEW.base_manifest_hash IS NOT OLD.base_manifest_hash))
+ OR (OLD.base_manifest_json IS NULL AND NEW.base_manifest_json IS NOT NULL AND (OLD.provisioning_status!='PENDING' OR NEW.provisioning_status!='CREATED'))
+BEGIN SELECT RAISE(ABORT,'repository baseline manifest immutable'); END;
+CREATE TRIGGER repo_base_manifest_insert_guard BEFORE INSERT ON execution_repositories
+WHEN NEW.base_manifest_json IS NOT NULL OR NEW.base_manifest_hash IS NOT NULL
+BEGIN SELECT RAISE(ABORT,'repository baseline requires provisioning proof'); END;
+CREATE TRIGGER artifact_bytes_immutable BEFORE UPDATE ON artifacts
+BEGIN SELECT RAISE(ABORT,'artifact metadata immutable'); END;
+CREATE TRIGGER evidence_no_update BEFORE UPDATE ON evidence
+BEGIN SELECT RAISE(ABORT,'evidence immutable'); END;
+CREATE TRIGGER evidence_no_delete BEFORE DELETE ON evidence
+BEGIN SELECT RAISE(ABORT,'evidence immutable'); END;
+CREATE TRIGGER criterion_evidence_no_update BEFORE UPDATE ON criterion_evidence
+BEGIN SELECT RAISE(ABORT,'criterion evidence immutable'); END;
+CREATE TRIGGER criterion_evidence_no_delete BEFORE DELETE ON criterion_evidence
+BEGIN SELECT RAISE(ABORT,'criterion evidence immutable'); END;
+CREATE TRIGGER acceptance_no_update BEFORE UPDATE ON manual_acceptances
+BEGIN SELECT RAISE(ABORT,'acceptance immutable'); END;
+CREATE TRIGGER acceptance_no_delete BEFORE DELETE ON manual_acceptances
+BEGIN SELECT RAISE(ABORT,'acceptance immutable'); END;

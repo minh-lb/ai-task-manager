@@ -123,3 +123,40 @@ The initial migration remains immutable (pinned SHA-256). The native Verify code
 - Exact workers provision, initialize, advance and await real Agent/check supervisors, independently heartbeat the claim and request Stop at the configured run timeout or shutdown. Stop is an operator revision/idempotency-fenced durable STOPPING transition under the broker gate; the runtime monitors abort the exact owned job and drain before terminal settlement. Known-stopped idle BLOCKED/AWAITING_ACCEPTANCE can be retired immediately; unresolved runtime/sandbox/provisioning retains locks and capacity as INTERRUPTED. Only a known-stopped FAILED/STOPPED run releases all exact locks; Retry provisions new private workspace and historical paths remain untouched. No implicit restart retry or forced deletion.
 - Required failure/optional dependency handling follows durable step state. Retry/Fix needing trusted classification/evidence remains blocked pending M6; final Verify Goal is deliberately BLOCKED, not COMPLETED, until the actual verification engine is wired. The final trusted verifier replaces this interim gate. Server shutdown stops dispatch and gives managed workers a bounded drain; uncertainty persists for reconciliation.
 - Tests cover actual Git/SQLite fresh Retry, missing readiness/no claim, real missing-runtime failure, unknown launch retaining lock, and native Linux actual check-only workflow + operator stop (Docker success/cancellation proved). No real provider inference.
+
+## M6a — Full candidate manifest and scope proof
+
+- Provisioning hashes exact raw Git blobs while writing the private pinned worktree, records executable mode, path, implicit directories, base SHA, exact private bare identity and manager worktree pointer hash, and commits an immutable canonical baseline manifest with the provisioned repository. Migration 0014 protects baseline, artifact/evidence/criterion links and acceptance history. Existing runs without recorded baseline fail closed.
+- The trusted candidate reader opens the exact approved VERIFYING attempt with all required predecessors passed and all runtime/sandbox stop proofs settled. It holds the shared broker gate across bounded full-root FD traversal and reauthorization, and validates private Git metadata before/after. It includes hidden/ignored/untracked bytes, paths, modes, and directories, excludes only the verified manager Git pointer, rejects links, aliases, unsupported entries, scope drift and limits. Canonical digest covers each sorted repository, approved base SHA and full manifest; source branch drift after claim cannot change the private raw baseline.
+- A bounded hash-only scope artifact is written create-only through owner-checked no-follow directory handles, with opaque ID/size/hash and append-only scope-only diff evidence; it is not semantic criterion evidence or acceptance. No final completion or lock release is possible in this slice.
+- Actual Git/SQLite tests cover multi-repo edits/additions/deletions/ignored-file/mode changes, pinned baseline stability with source drift, outside-scope and pointer/link tampering, immutable baseline and artifact digest checks.
+
+### M6b — trusted final command evidence (in progress until acceptance gate)
+
+The final Verify Goal step re-runs the union of required repository checks and
+required command-criterion check IDs through the existing supervised Docker
+broker, regardless of earlier workflow checks. The approved raw candidate is
+rehashed before and after each check; the scoped snapshot digest must match
+its exact projection. Only actual stopped results with matching stored job,
+exit status, bounded output file sizes and SHA-256 can pass. Command artifacts
+contain the approved argv hash, relative cwd, job/check IDs and output hashes,
+not raw command output. All mapped command criteria link to the actual
+check evidence; a failed or unproven check never freezes a passing digest.
+The candidate digest binds the goal, workspace, mandatory attempts and exact
+verified artifact hashes. Final acceptance remains explicitly blocked until
+the operator acceptance and final completion predicates are implemented.
+
+### M6c — structured advisory Reviewer
+
+The manager captures the exact approved candidate before a reserved read-only
+Reviewer launches, and rehashes it after actual process-group stop and bridge
+drain. The strict bounded schema contains one assessment for every required
+criterion, controlled rationale categories, and concrete approved file paths
+with exact hashes. No arbitrary model prose, source bytes, credentials or host
+paths enter the review artifacts. A non-matching rationale is a material
+finding and blocks; missing or invalid evidence also blocks. A successful
+Reviewer step is advisory only. The final verifier requires the latest passed
+review attempt and matching workspace digest, revalidates immutable artifact
+bytes and criterion links, includes it in the candidate digest, and refuses
+required review criteria without matching assessment evidence. Operator
+acceptance and the completion transaction remain separate.
