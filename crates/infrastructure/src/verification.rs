@@ -486,7 +486,7 @@ impl Database {
                 for criterion in crate::review_evidence::verified_review_criteria(
                     &bytes,
                     &auth.envelope,
-                    &candidate,
+                    candidate,
                 )? {
                     if !links.contains(&(criterion.clone(), evidence_id.clone())) {
                         return Err(BrokerError::Conflict);
