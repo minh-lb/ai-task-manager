@@ -156,6 +156,17 @@ async fn inspect(
     exact_dir(&db.data_root, &db.data_root_key)?;
     exact_dir(root, key)?;
     direct_children(root, &scope.sources, true)?;
+    // Refuse links, mount crossings and foreign entries before even invoking
+    // metadata-only Git on the retained root. Recheck during the raw scan.
+    let preflight_root = root.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let dev = fs::symlink_metadata(&preflight_root)
+            .map_err(io_error)?
+            .dev();
+        safe_tree(&preflight_root, dev, 0, &mut 500_000)
+    })
+    .await
+    .map_err(|_| CatalogError::RuntimeUnavailable)??;
     // Git metadata checked before and after the bounded raw scan. Expensive
     // filesystem traversal stays off the async runtime, under the manager gate.
     for s in &scope.sources {
