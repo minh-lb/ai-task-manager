@@ -225,6 +225,9 @@ async fn execution_read_routes_are_authenticated_and_snapshot_bound() {
     let (status, queued) = client.call("GET", &history, Value::Null, None).await;
     assert_eq!(status, 200, "{queued}");
     assert_eq!(queued["items"], json!([]));
+    assert_eq!(queued["latestGoalJob"]["id"], j.id);
+    assert_eq!(queued["latestGoalJob"]["status"], "SUCCEEDED");
+    assert!(queued["latestGoalJob"].get("requestJson").is_none());
     assert_eq!(queued["queue"]["enabled"], true);
     assert_eq!(queued["queue"]["position"], 1);
     assert_eq!(queued["queue"]["reason"], "WAITING_FOR_DISPATCH");

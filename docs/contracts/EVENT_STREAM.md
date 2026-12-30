@@ -11,6 +11,9 @@ protected HTTP routes. Artifact content is obtained only from the existing
   Queue position counts enabled, ready tasks in the scheduler's aged
   priority/FIFO ordering. It is not an ETA or guarantee that a task can claim:
   the repository lock, capacity, approval and actual preflight still apply.
+  The latest persisted Goal generation/revision job is included as
+  `latestGoalJob` using the existing safe GoalJob projection, so failed jobs
+  can be recovered after refresh without exposing raw request data.
 - `GET /api/v1/executions/{id}`, `/steps`, `/summary`: persisted immutable
   Goal/run identity and current revision, ordered attempts by fix round then
   approved topological order and attempt; repository base/branch/workspace

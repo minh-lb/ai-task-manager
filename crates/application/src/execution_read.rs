@@ -1,6 +1,6 @@
 //! Operator-only execution projections. Runtime authority, secret references and raw logs
 //! are deliberately absent from these read models.
-use crate::goals::Goal;
+use crate::goals::{Goal, GoalJob};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -43,6 +43,7 @@ pub struct ExecutionHistory {
     /// Run number of the last returned item (newest first); null if exhausted.
     pub next_cursor: Option<i64>,
     pub queue: Option<QueueView>,
+    pub latest_goal_job: Option<GoalJob>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

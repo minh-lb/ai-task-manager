@@ -12,11 +12,11 @@ const EXEC_SELECT: &str = "SELECT e.id,e.task_id,e.goal_id,g.version AS goal_ver
 const EVIDENCE_SELECT: &str = "SELECT e.id,e.execution_id,e.step_run_id,e.goal_id,e.goal_hash,e.workspace_digest,e.type,e.result,e.source,e.artifact_id,a.sha256,a.byte_size,a.media_type,e.created_at FROM evidence e JOIN artifacts a ON a.id=e.artifact_id AND a.execution_id=e.execution_id";
 
 async fn execution_row(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<SqliteRow> {
-    Ok(sqlx::query(&format!("{EXEC_SELECT} WHERE e.id=?"))
+    sqlx::query(&format!("{EXEC_SELECT} WHERE e.id=?"))
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?
-        .ok_or(CatalogError::NotFound)?)
+        .ok_or(CatalogError::NotFound)
 }
 fn envelope(row: &SqliteRow) -> Result<GoalEnvelope> {
     let material: GoalEnvelope = serde_json::from_str(&row.try_get::<String, _>("snapshot_json")?)?;
@@ -370,11 +370,19 @@ impl Database {
             None
         };
         let queue = queue_view(&mut tx, task).await?;
+        let latest_job_id: Option<String> = sqlx::query_scalar("SELECT id FROM jobs WHERE task_id=? AND kind IN ('goal_generate','goal_revise') ORDER BY created_at DESC,rowid DESC LIMIT 1")
+            .bind(task).fetch_optional(&mut *tx).await?;
+        let latest_goal_job = if let Some(id) = latest_job_id {
+            Some(crate::goal_versions::job(&mut tx, &id).await?)
+        } else {
+            None
+        };
         tx.commit().await?;
         Ok(ExecutionHistory {
             items,
             next_cursor,
             queue,
+            latest_goal_job,
         })
     }
 
@@ -499,7 +507,7 @@ impl Database {
         if !exists {
             return Err(CatalogError::NotFound);
         }
-        let rows = sqlx::query("SELECT e.seq,e.type,e.created_at,e.revision,s.id AS step_run_id FROM events e LEFT JOIN step_runs s ON s.execution_id=e.execution_id AND s.id=coalesce(e.step_run_id,json_extract(e.payload_json,'$.stepRunId')) WHERE e.execution_id=? AND e.seq>? AND e.type IN ('execution.claimed','execution.workflow_initialized','execution.step_started','execution.step_finished','execution.repair_started','execution.repair_finished','execution.retry_scheduled','execution.stop_requested','execution.settled','execution.interrupted','execution.provisioning_failed','execution.awaiting_acceptance','execution.completed','execution.rejected','execution.reconciled','execution.provisioning_started','execution.repository_provisioned','execution.provisioned','execution.repair_budget_exhausted','sandbox.interrupted') ORDER BY e.seq LIMIT ?")
+        let rows = sqlx::query("SELECT e.seq,e.type,e.created_at,e.revision,s.id AS step_run_id FROM events e LEFT JOIN step_runs s ON s.execution_id=e.execution_id AND s.id=coalesce(e.step_run_id,json_extract(e.payload_json,'$.stepRunId')) WHERE e.execution_id=? AND e.seq>? AND e.type IN ('execution.claimed','execution.workflow_initialized','execution.step_started','execution.step_finished','execution.repair_started','execution.repair_finished','execution.retry_scheduled','execution.stop_requested','execution.settled','execution.interrupted','execution.provisioning_failed','execution.awaiting_acceptance','execution.completed','execution.rejected','execution.reconciled','execution.provisioning_started','execution.repository_provisioned','execution.provisioned','execution.repair_budget_exhausted','execution.workspace_cleaned','sandbox.interrupted') ORDER BY e.seq LIMIT ?")
             .bind(id).bind(query.after).bind(query.limit+1).fetch_all(&mut *tx).await?;
         let more = rows.len() > query.limit as usize;
         let items = rows
