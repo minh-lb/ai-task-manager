@@ -34,6 +34,9 @@ jobs:
         run: node scripts/package-platform.mjs artifacts/packages target/release/atm-server apps/web/out
       - name: Offline installation and native manager smoke
         run: node scripts/smoke-package.mjs artifacts/packages/*.tgz
+      - name: Measure synthetic 1,000-task native benchmark
+        if: matrix.os == 'ubuntu-24.04'
+        run: node scripts/benchmark-local.mjs target/release/atm-server artifacts/packages/benchmark.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: success()
         with:
