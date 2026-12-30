@@ -75,16 +75,20 @@ fn directory_flags() -> OFlags {
 fn regular_flags() -> OFlags {
     OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC
 }
-fn owned_dir(st: &Stat) -> bool {
+fn owner_dir(st: &Stat) -> bool {
     FileType::from_raw_mode(st.st_mode) == FileType::Directory
         && st.st_uid == crate::effective_uid()
-        && st.st_mode & 0o077 == 0
 }
-fn owned_file(st: &Stat) -> bool {
+fn owner_file(st: &Stat) -> bool {
     FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
         && st.st_uid == crate::effective_uid()
         && st.st_nlink == 1
-        && st.st_mode & 0o077 == 0
+}
+fn owned_dir(st: &Stat) -> bool {
+    owner_dir(st) && st.st_mode & 0o077 == 0
+}
+fn owned_file(st: &Stat) -> bool {
+    owner_file(st) && st.st_mode & 0o077 == 0
 }
 fn same(a: &Stat, b: &Stat) -> bool {
     a.st_dev == b.st_dev && a.st_ino == b.st_ino
@@ -131,13 +135,17 @@ fn lookup(dir: &OwnedFd, name: &str) -> Result<Option<Stat>> {
     }
 }
 fn open_dir(parent: &OwnedFd, name: &str) -> Result<OwnedFd> {
+    open_dir_policy(parent, name, false)
+}
+fn open_dir_policy(parent: &OwnedFd, name: &str, cleanup_only: bool) -> Result<OwnedFd> {
+    let valid = if cleanup_only { owner_dir } else { owned_dir };
     let st = lookup(parent, name)?.ok_or(BrokerError::ScopeDenied)?;
-    if !owned_dir(&st) {
+    if !valid(&st) {
         return denied();
     }
     let fd = fs::openat(parent, name, directory_flags(), Mode::empty()).map_err(io_error)?;
     let actual = fs::fstat(&fd).map_err(io_error)?;
-    if !owned_dir(&actual) || !same(&st, &actual) {
+    if !valid(&actual) || !same(&st, &actual) {
         return denied();
     }
     Ok(fd)
@@ -444,6 +452,19 @@ impl ScopedRoot {
             bytes: 0,
             sha256: None,
         })?;
+        self.copy_dir(&self.root, repo, ".", None, budget, (0, false))
+    }
+    /// Only an explicit terminal cleanup may read ordinary owner-created files
+    /// within the exact private root. Verification, snapshots and every agent
+    /// tool retain the stricter private-mode policy. No links are followed.
+    pub(crate) fn cleanup_manifest(&self, repo: &str, budget: &mut SnapshotBudget) -> Result<()> {
+        budget.push(ManifestEntry {
+            repository_id: repo.into(),
+            path: ".".into(),
+            mode: "040000".into(),
+            bytes: 0,
+            sha256: None,
+        })?;
         self.copy_dir(&self.root, repo, ".", None, budget, (0, true))
     }
     pub(crate) fn snapshot(
@@ -464,7 +485,7 @@ impl ScopedRoot {
             bytes: 0,
             sha256: None,
         })?;
-        self.copy_dir(&self.root, repo, ".", Some(dest), budget, (0, true))
+        self.copy_dir(&self.root, repo, ".", Some(dest), budget, (0, false))
     }
     fn copy_dir(
         &self,
@@ -477,7 +498,9 @@ impl ScopedRoot {
     ) -> Result<()> {
         use sha2::{Digest, Sha256};
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-        let (depth, skip_root_git) = walk;
+        let (depth, cleanup_only) = walk;
+        let dir_ok = if cleanup_only { owner_dir } else { owned_dir };
+        let file_ok = if cleanup_only { owner_file } else { owned_file };
         if depth >= 64 {
             return Err(BrokerError::LimitExceeded);
         }
@@ -488,7 +511,7 @@ impl ScopedRoot {
         }
         for name in names {
             // The single manager-created worktree pointer is never copied.
-            if skip_root_git && relative == "." && name == ".git" {
+            if relative == "." && name == ".git" {
                 continue;
             }
             let path = if relative == "." {
@@ -507,8 +530,8 @@ impl ScopedRoot {
             }
             let st = lookup(dir, &name)?.ok_or(BrokerError::Conflict)?;
             let target = dest.map(|d| d.join(&name));
-            if owned_dir(&st) {
-                let next = open_dir(dir, &name)?;
+            if dir_ok(&st) {
+                let next = open_dir_policy(dir, &name, cleanup_only)?;
                 if let Some(target) = &target {
                     std::fs::DirBuilder::new()
                         .mode(0o700)
@@ -528,15 +551,15 @@ impl ScopedRoot {
                     &path,
                     target.as_deref(),
                     budget,
-                    (depth + 1, skip_root_git),
+                    (depth + 1, cleanup_only),
                 )?;
                 let current = lookup(dir, &name)?.ok_or(BrokerError::Conflict)?;
-                if !owned_dir(&current) || !same(&st, &current) {
+                if !dir_ok(&current) || !same(&st, &current) {
                     return Err(BrokerError::Conflict);
                 }
                 continue;
             }
-            if !owned_file(&st) || !inside(&self.prefixes, &path) {
+            if !file_ok(&st) || !inside(&self.prefixes, &path) {
                 return denied();
             }
             let size = u64::try_from(st.st_size).map_err(|_| BrokerError::LimitExceeded)?;
@@ -548,7 +571,7 @@ impl ScopedRoot {
             let fd =
                 fs::openat(dir, name.as_str(), regular_flags(), Mode::empty()).map_err(io_error)?;
             let actual = fs::fstat(&fd).map_err(io_error)?;
-            if !owned_file(&actual) || !same(&st, &actual) || st.st_size != actual.st_size {
+            if !file_ok(&actual) || !same(&st, &actual) || st.st_size != actual.st_size {
                 return Err(BrokerError::Conflict);
             }
             let mut input = File::from(fd);
@@ -594,7 +617,7 @@ impl ScopedRoot {
                 || initial.mtime_nsec() != after.mtime_nsec()
                 || initial.ctime() != after.ctime()
                 || initial.ctime_nsec() != after.ctime_nsec()
-                || !owned_file(&current)
+                || !file_ok(&current)
                 || !same(&st, &current)
             {
                 return Err(BrokerError::Conflict);
