@@ -148,6 +148,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/events/ws": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["subscribe_events_websocket"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/evidence/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_evidence"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/executions/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_execution"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/executions/{id}/cleanup": {
         parameters: {
             query?: never;
@@ -164,6 +212,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/executions/{id}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_execution_logs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/executions/{id}/reconcile": {
         parameters: {
             query?: never;
@@ -174,6 +238,38 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["reconcile_execution"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/executions/{id}/steps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_execution_steps"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/executions/{id}/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_execution_summary"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -500,6 +596,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/steps/{id}/evidence": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_step_evidence"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/tasks": {
         parameters: {
             query?: never;
@@ -542,6 +654,22 @@ export interface paths {
         get: operations["get_acceptance"];
         put?: never;
         post: operations["decide_acceptance"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tasks/{id}/executions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_task_executions"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1127,6 +1255,20 @@ export interface components {
             /** Format: int64 */
             timeoutSeconds: number;
         };
+        CheckJobView: {
+            createdAt: string;
+            errorCode?: string | null;
+            /** Format: int32 */
+            exitCode?: number | null;
+            finishedAt?: string | null;
+            id: string;
+            status: string;
+            stderrHash?: string | null;
+            stdoutHash?: string | null;
+            stepRunId: string;
+            stoppedConfirmed: boolean;
+            truncated: boolean;
+        };
         CheckSpec: {
             argv: string[];
             cwdRelative: string;
@@ -1260,6 +1402,61 @@ export interface components {
             /** Format: int64 */
             oldestCursor: number;
         };
+        EvidenceList: {
+            items: components["schemas"]["EvidenceView"][];
+        };
+        EvidenceView: {
+            artifactId: string;
+            /** Format: int64 */
+            byteSize: number;
+            createdAt: string;
+            criterionIds: string[];
+            executionId: string;
+            goalHash: string;
+            goalId: string;
+            id: string;
+            mediaType: string;
+            result: string;
+            sha256: string;
+            source: string;
+            stepRunId: string;
+            type: string;
+            workspaceDigest: string;
+        };
+        ExecutionHistory: {
+            items: components["schemas"]["ExecutionView"][];
+            latestGoalJob?: null | components["schemas"]["GoalJob"];
+            /**
+             * Format: int64
+             * @description Run number of the last returned item (newest first); null if exhausted.
+             */
+            nextCursor?: number | null;
+            queue?: null | components["schemas"]["QueueView"];
+        };
+        ExecutionLogEntry: {
+            /** Format: int64 */
+            revision?: number | null;
+            /** Format: int64 */
+            seq: number;
+            stepRunId?: string | null;
+            time: string;
+            type: string;
+        };
+        ExecutionLogPage: {
+            items: components["schemas"]["ExecutionLogEntry"][];
+            /** Format: int64 */
+            nextCursor?: number | null;
+        };
+        ExecutionRepositoryView: {
+            baseCommit: string;
+            diffDigest?: string | null;
+            provisioningStatus: string;
+            repositoryId: string;
+            resultCommit?: string | null;
+            sourceBranch: string;
+            workingBranch: string;
+            workspacePath: string;
+        };
         ExecutionSelection: {
             agentVersionId: string;
             /** @enum {string} */
@@ -1268,6 +1465,39 @@ export interface components {
             /** @enum {string} */
             mode: "workflow";
             workflowVersionId: string;
+        };
+        ExecutionSummary: {
+            evidence: components["schemas"]["EvidenceView"][];
+            execution: components["schemas"]["ExecutionView"];
+            goal: components["schemas"]["Goal"];
+            mandatoryChecks: components["schemas"]["MandatoryCheckView"][];
+            repositories: components["schemas"]["ExecutionRepositoryView"][];
+            /** @description Non-secret diagnostic codes, not a claim of successful verification. */
+            risks: string[];
+            steps: components["schemas"]["StepView"][];
+        };
+        ExecutionView: {
+            candidateDigest?: string | null;
+            createdAt: string;
+            failureReason?: string | null;
+            finishedAt?: string | null;
+            goalHash: string;
+            goalId: string;
+            /** Format: int64 */
+            goalVersion: number;
+            id: string;
+            /** Format: int32 */
+            progressPercent: number;
+            repositoryLocksRetained: boolean;
+            /** Format: int64 */
+            revision: number;
+            /** Format: int64 */
+            runNumber: number;
+            status: string;
+            stoppedConfirmed: boolean;
+            taskId: string;
+            updatedAt: string;
+            workspaceDigest?: string | null;
         };
         GeneralResponse: {
             /** Format: int64 */
@@ -1374,6 +1604,14 @@ export interface components {
         JobDetail: components["schemas"]["GoalJob"] | components["schemas"]["ChatJob"];
         /** @enum {string} */
         Locale: "vi" | "en";
+        MandatoryCheckView: {
+            checkId: string;
+            evidenceIds: string[];
+            /** Format: int32 */
+            expectedExitCode: number;
+            latestJob?: null | components["schemas"]["CheckJobView"];
+            repositoryId: string;
+        };
         MaterialAgent: {
             agentVersionId: string;
             contentHash: string;
@@ -1531,6 +1769,16 @@ export interface components {
          * @enum {string}
          */
         ProviderKind: "openai" | "anthropic" | "google";
+        QueueView: {
+            enabled: boolean;
+            notBefore?: string | null;
+            /**
+             * Format: int64
+             * @description Position in the scheduler's ready ordering, not an execution/start-time promise.
+             */
+            position?: number | null;
+            reason: string;
+        };
         /** @enum {string} */
         ReconcileAction: "inspect" | "confirm_stopped" | "terminate_owned";
         ReconcileCommand: {
@@ -1605,6 +1853,28 @@ export interface components {
         StartMode: "manual" | "auto";
         /** @enum {string} */
         StepKind: "agent" | "check" | "verify_goal";
+        StepList: {
+            items: components["schemas"]["StepView"][];
+        };
+        StepView: {
+            agentVersionId?: string | null;
+            /** Format: int64 */
+            attempt: number;
+            /** Format: int32 */
+            exitCode?: number | null;
+            failureReason?: string | null;
+            finishedAt?: string | null;
+            /** Format: int64 */
+            fixRound: number;
+            id: string;
+            kind: string;
+            required: boolean;
+            retryNotBefore?: string | null;
+            startedAt?: string | null;
+            status: string;
+            stepId: string;
+            stoppedConfirmed: boolean;
+        };
         Task: {
             allowedCommands: string[];
             blockedReason?: string | null;
@@ -2586,6 +2856,194 @@ export interface operations {
             };
         };
     };
+    subscribe_events_websocket: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Operator WebSocket upgrade; subscribe with an after cursor */
+            101: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_evidence: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvidenceView"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_execution: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExecutionView"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     cleanup_execution: {
         parameters: {
             query?: never;
@@ -2670,6 +3128,79 @@ export interface operations {
             };
         };
     };
+    list_execution_logs: {
+        parameters: {
+            query?: {
+                /** @description Event sequence cursor */
+                after?: number;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExecutionLogPage"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     reconcile_execution: {
         parameters: {
             query?: never;
@@ -2729,6 +3260,144 @@ export interface operations {
                 };
             };
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_execution_steps: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StepList"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_execution_summary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExecutionSummary"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4415,6 +5084,75 @@ export interface operations {
             };
         };
     };
+    list_step_evidence: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvidenceList"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     list_tasks: {
         parameters: {
             query?: {
@@ -4735,6 +5473,79 @@ export interface operations {
                 };
             };
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_task_executions: {
+        parameters: {
+            query?: {
+                /** @description Run number cursor, newest first */
+                after?: number;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExecutionHistory"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

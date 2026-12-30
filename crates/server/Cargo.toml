@@ -22,3 +22,6 @@ subtle.workspace = true
 sqlx.workspace = true
 tower.workspace = true
 tempfile.workspace = true
+
+tokio-tungstenite = "0.29"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

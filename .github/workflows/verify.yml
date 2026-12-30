@@ -166,6 +166,8 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: success()
         with:
-          name: foundation-e2e
-          path: artifacts/m1-session.png
+          name: application-e2e
+          path: |
+            artifacts/m1-session.png
+            artifacts/m7-*.png
           if-no-files-found: error

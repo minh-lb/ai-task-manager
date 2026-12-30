@@ -311,7 +311,9 @@ impl Database {
     }
     pub async fn get_task(&self, id: &str) -> Result<CatalogDetail<Task>> {
         let mut tx = self.pool().begin().await?;
-        let item = task_tx(&mut tx, id).await?;
+        let mut item = task_tx(&mut tx, id).await?;
+        item.progress_percent =
+            crate::execution_read::task_progress(&mut tx, id, item.status.as_str()).await?;
         let event_cursor = catalog::high_water(&mut tx).await?;
         tx.commit().await?;
         Ok(CatalogDetail { item, event_cursor })
@@ -334,7 +336,10 @@ impl Database {
           .bind(&q.project_id).bind(&q.project_id).bind(status).bind(status).bind(text).bind(text).bind(&time).bind(&time).bind(&time).bind(&id).bind(catalog.limit+1).fetch_all(&mut *tx).await?;
         let mut items = Vec::with_capacity(ids.len());
         for id in ids {
-            items.push(task_tx(&mut tx, &id).await?);
+            let mut item = task_tx(&mut tx, &id).await?;
+            item.progress_percent =
+                crate::execution_read::task_progress(&mut tx, &id, item.status.as_str()).await?;
+            items.push(item);
         }
         let next_cursor = if items.len() > catalog.limit as usize {
             items.pop();

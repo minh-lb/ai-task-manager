@@ -56,7 +56,7 @@ pub(crate) async fn version(
     }
     Ok(value)
 }
-async fn job(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<GoalJob> {
+pub(crate) async fn job(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<GoalJob> {
     let r =
         sqlx::query("SELECT * FROM jobs WHERE id=? AND kind IN ('goal_generate','goal_revise')")
             .bind(id)
