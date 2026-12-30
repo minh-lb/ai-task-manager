@@ -157,6 +157,7 @@ pub(crate) async fn task_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Resul
             }
             commands
         }
+        TaskStatus::Interrupted => vec!["reconcile"],
         _ => vec![],
     };
     let mut blocked_reason = if status == TaskStatus::Blocked {

@@ -489,6 +489,7 @@ pub fn router_with_web(state: AppState, web: &std::path::Path, csp: HeaderValue)
         tasks::stop_task,
         tasks::get_acceptance,
         tasks::get_artifact,
+        tasks::reconcile_execution,
         tasks::decide_acceptance,
         tasks::revise_scope,
         goals::generate,

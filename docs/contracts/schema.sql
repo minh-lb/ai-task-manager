@@ -321,6 +321,7 @@ CREATE TABLE sandbox_jobs (
   truncated INTEGER NOT NULL DEFAULT 0 CHECK(truncated IN (0,1)),
   cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0,1)),
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT,
+  interrupted_from TEXT CHECK(interrupted_from IS NULL OR interrupted_from IN ('PREPARING','SNAPSHOT_READY','CREATING','CREATED','RUNNING')),
   FOREIGN KEY(execution_id,claim_token) REFERENCES executions(id,claim_token),
   FOREIGN KEY(execution_id,goal_hash) REFERENCES executions(id,goal_hash),
   FOREIGN KEY(execution_id,step_run_id) REFERENCES step_runs(execution_id,id),
@@ -493,3 +494,8 @@ BEGIN SELECT RAISE(ABORT,'completion requires the verified candidate and decisio
 CREATE TRIGGER accepted_evidence_frozen BEFORE INSERT ON evidence
 WHEN NEW.type!='manual' AND EXISTS(SELECT 1 FROM manual_acceptances d WHERE d.execution_id=NEW.execution_id AND d.decision='accept')
 BEGIN SELECT RAISE(ABORT,'automated evidence frozen after acceptance'); END;
+
+CREATE TRIGGER sandbox_recovery_phase_immutable BEFORE UPDATE OF interrupted_from ON sandbox_jobs
+WHEN (OLD.interrupted_from IS NOT NULL AND NEW.interrupted_from IS NOT OLD.interrupted_from)
+ OR (OLD.interrupted_from IS NULL AND NEW.interrupted_from IS NOT NULL AND (NEW.status!='INTERRUPTED' OR NEW.interrupted_from!=OLD.status))
+BEGIN SELECT RAISE(ABORT,'sandbox interrupted phase immutable'); END;

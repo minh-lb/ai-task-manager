@@ -181,3 +181,21 @@ known-stopped execution with locks retained. No model response can accept.
 Machine-only command criteria may complete without operator decision only
 after the actual deterministic checks pass. Migration 0015 adds durable
 acceptance, completion and post-acceptance evidence fences.
+
+### M6.3a — explicit interrupted execution reconciliation
+
+The recovery command uses the exact execution revision and durably
+owned identities. Inspection returns blockers without modifying state.
+A live or unknown Pi group remains uncertain; recovery never signals
+a numeric PID recovered from disk. Only a verified absent owned group
+can be retired. Sandbox interrupted phase is recorded before startup
+changes status; PREPARING/SNAPSHOT_READY are proven pre-create, while
+unknown create intent remains blocked. On Linux, a persisted full
+container ID plus owner labels and name allow explicit removal of an
+already stopped container, or explicit termination of that exact owned
+container. Absence requires a successful trusted daemon list. No
+container name or arbitrary command is accepted from the operator.
+After all proof, retire the old execution/task STOPPED and release the
+exact locks atomically; do not requeue or reuse its modified worktree.
+Uncertain provisioning, processes, containers or lock identity retain
+locks and capacity. Historical step attempts and evidence are preserved.

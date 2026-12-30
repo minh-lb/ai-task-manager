@@ -3975,3 +3975,307 @@ async fn coordinator_native_command_acceptance_rechecks_job_output() {
     );
     assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 0);
 }
+
+#[tokio::test]
+async fn reconcile_exact_process_group_requires_actual_stop_and_never_resumes() {
+    use atm_application::tasks::{ReconcileAction, ReconcileCommand, TaskStatus};
+    use atm_infrastructure::process_identity::RuntimeIdentity;
+    use std::os::unix::process::CommandExt;
+    let f = Fixture::new().await;
+    let (c, step) = broker_fixture(&f, 0, DEVELOPER_POLICY, "src").await;
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let identity = RuntimeIdentity::capture_owned(child.id() as i32).unwrap();
+    sqlx::query("UPDATE step_runs SET runtime_kind='pi',session_id=? WHERE id=?")
+        .bind(atm_domain::Id::new().to_string())
+        .bind(&step)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE step_runs SET launch_intent=1,stopped_confirmed=0 WHERE id=?")
+        .bind(&step)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE step_runs SET runtime_identity_json=? WHERE id=?")
+        .bind(serde_json::to_string(&identity).unwrap())
+        .bind(&step)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    f.db.close().await;
+    let db = Database::open(f.dir.path()).await.unwrap();
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM executions WHERE id=?")
+        .bind(&c.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    let inspect = db
+        .reconcile_execution(
+            &c.id,
+            ReconcileCommand {
+                revision,
+                action: ReconcileAction::Inspect,
+            },
+            "inspect",
+        )
+        .await
+        .unwrap();
+    assert_eq!(inspect.status, "INTERRUPTED");
+    assert!(!inspect.blockers.is_empty());
+    let live = db
+        .reconcile_execution(
+            &c.id,
+            ReconcileCommand {
+                revision,
+                action: ReconcileAction::TerminateOwned,
+            },
+            "live",
+        )
+        .await
+        .unwrap();
+    assert!(!live.stopped_confirmed);
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "recovery never signals stale numeric PID"
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM repo_locks").await, 1);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let confirm = ReconcileCommand {
+        revision,
+        action: ReconcileAction::ConfirmStopped,
+    };
+    let stopped = db
+        .reconcile_execution(&c.id, confirm.clone(), "confirm")
+        .await
+        .unwrap();
+    assert_eq!(stopped.status, "STOPPED");
+    assert!(stopped.stopped_confirmed);
+    assert_eq!(
+        db.reconcile_execution(&c.id, confirm, "confirm")
+            .await
+            .unwrap()
+            .revision,
+        stopped.revision
+    );
+    assert_eq!(count(&db, "SELECT count(*) FROM repo_locks").await, 0);
+    assert_eq!(count(&db, "SELECT count(*) FROM queue_entries").await, 0);
+    assert_eq!(
+        db.get_task(&c.task_id).await.unwrap().item.status,
+        TaskStatus::Stopped
+    );
+}
+#[tokio::test]
+async fn reconcile_unknown_launch_retains_lock_but_precreate_snapshot_can_retire() {
+    use atm_application::tasks::{ReconcileAction, ReconcileCommand};
+    let f = Fixture::new().await;
+    let (c, step) = broker_fixture(&f, 0, DEVELOPER_POLICY, "src").await;
+    sqlx::query("UPDATE step_runs SET runtime_kind='pi',session_id=? WHERE id=?")
+        .bind(atm_domain::Id::new().to_string())
+        .bind(&step)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE step_runs SET launch_intent=1,stopped_confirmed=0 WHERE id=?")
+        .bind(&step)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    f.db.close().await;
+    let db = Database::open(f.dir.path()).await.unwrap();
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM executions WHERE id=?")
+        .bind(&c.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    let uncertain = db
+        .reconcile_execution(
+            &c.id,
+            ReconcileCommand {
+                revision,
+                action: ReconcileAction::ConfirmStopped,
+            },
+            "unknown",
+        )
+        .await
+        .unwrap();
+    assert!(!uncertain.stopped_confirmed);
+    assert_eq!(count(&db, "SELECT count(*) FROM repo_locks").await, 1);
+    db.close().await;
+
+    let f = Fixture::new().await;
+    let (c, step, check, _) = check_fixture(&f, "true", 30).await;
+    let p =
+        f.db.prepare_approved_check(&c.id, &c.claim_token, &step, &check)
+            .await
+            .unwrap();
+    f.db.close().await;
+    let db = Database::open(f.dir.path()).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT interrupted_from FROM sandbox_jobs WHERE id=?")
+            .bind(&p.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+        "SNAPSHOT_READY"
+    );
+    let revision: i64 = sqlx::query_scalar("SELECT revision FROM executions WHERE id=?")
+        .bind(&c.id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    let result = db
+        .reconcile_execution(
+            &c.id,
+            ReconcileCommand {
+                revision,
+                action: ReconcileAction::ConfirmStopped,
+            },
+            "retire-precreate",
+        )
+        .await
+        .unwrap();
+    assert!(result.stopped_confirmed);
+    assert_eq!(count(&db, "SELECT count(*) FROM repo_locks").await, 0);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM sandbox_jobs WHERE status='FAILED' AND stopped_confirmed=1"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn docker_production_reconcile_only_exact_owned_container() {
+    if std::env::var("ATM_TEST_DOCKER").as_deref() != Ok("1") {
+        return;
+    }
+    use atm_application::tasks::{ReconcileAction, ReconcileCommand};
+    use std::process::Command;
+    fn docker(args: &[&str]) -> std::process::Output {
+        Command::new("docker")
+            .args(["--host=unix:///var/run/docker.sock"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+    struct Cleanup(String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = docker(&["container", "rm", "-f", &self.0]);
+        }
+    }
+    for owned in [false, true] {
+        let f = Fixture::new().await;
+        let (c, step, check, _) = check_fixture(&f, "true", 30).await;
+        let p =
+            f.db.prepare_approved_check(&c.id, &c.claim_token, &step, &check)
+                .await
+                .unwrap();
+        let (name, nonce): (String, String) =
+            sqlx::query_as("SELECT container_name,ownership_nonce FROM sandbox_jobs WHERE id=?")
+                .bind(&p.id)
+                .fetch_one(f.db.pool())
+                .await
+                .unwrap();
+        let label_job = format!("com.atm.job={}", p.id);
+        let label_execution = format!("com.atm.execution={}", c.id);
+        let label_nonce = format!(
+            "com.atm.nonce={}",
+            if owned { &nonce } else { "wrong-fixture-nonce" }
+        );
+        let made = docker(&[
+            "container",
+            "create",
+            "--name",
+            &name,
+            "--label",
+            &label_job,
+            "--label",
+            &label_execution,
+            "--label",
+            &label_nonce,
+            "--network",
+            "none",
+            "--read-only",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--entrypoint",
+            "/bin/sleep",
+            atm_infrastructure::docker_check::IMAGE,
+            "60",
+        ]);
+        assert!(
+            made.status.success(),
+            "{}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+        let id = String::from_utf8(made.stdout).unwrap().trim().to_owned();
+        let _cleanup = Cleanup(id.clone());
+        sqlx::query("UPDATE sandbox_jobs SET status='CREATING' WHERE id=?")
+            .bind(&p.id)
+            .execute(f.db.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE sandbox_jobs SET status='CREATED',container_id=? WHERE id=?")
+            .bind(&id)
+            .bind(&p.id)
+            .execute(f.db.pool())
+            .await
+            .unwrap();
+        assert!(docker(&["container", "start", &id]).status.success());
+        sqlx::query("UPDATE sandbox_jobs SET status='RUNNING' WHERE id=?")
+            .bind(&p.id)
+            .execute(f.db.pool())
+            .await
+            .unwrap();
+        f.db.close().await;
+        let db = Database::open(f.dir.path()).await.unwrap();
+        let revision: i64 = sqlx::query_scalar("SELECT revision FROM executions WHERE id=?")
+            .bind(&c.id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        let inspection = db
+            .reconcile_execution(
+                &c.id,
+                ReconcileCommand {
+                    revision,
+                    action: ReconcileAction::ConfirmStopped,
+                },
+                "confirm-live",
+            )
+            .await
+            .unwrap();
+        assert!(!inspection.stopped_confirmed);
+        assert!(docker(&["container", "inspect", &id]).status.success());
+        let result = db
+            .reconcile_execution(
+                &c.id,
+                ReconcileCommand {
+                    revision,
+                    action: ReconcileAction::TerminateOwned,
+                },
+                "terminate-owned",
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.stopped_confirmed, owned, "{result:?}");
+        assert_eq!(
+            docker(&["container", "inspect", &id]).status.success(),
+            !owned
+        );
+        assert_eq!(
+            count(&db, "SELECT count(*) FROM repo_locks").await,
+            if owned { 0 } else { 2 }
+        );
+    }
+}
