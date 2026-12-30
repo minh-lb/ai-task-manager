@@ -7,10 +7,12 @@ This milestone prepares release **candidates**. The `Package smoke (no publicati
 Require native platform Node 24.24.0 and Git 2.43+. Select the matching platform/architecture tarball and verify the SHA-256 sidecar (Linux `sha256sum -c <file>.sha256`, macOS `shasum -a 256 -c <file>.sha256`). Install directly without building or fetching Pi dependencies:
 
 ```sh
-npm install --global --offline --ignore-scripts ./ai-task-manager-0.1.0-linux-x64.tgz
+(umask 022; npm install --global --offline --ignore-scripts ./ai-task-manager-0.1.0-linux-x64.tgz)
 atm doctor
 atm start
 ```
+
+npm extracts files using the installer umask; the subshell above ensures that the package is not installed group/world-writable under permissive system defaults. Keep runtime manifest checks enabled.
 
 The package name is `@minh-lb/ai-task-manager` in the local tarball; candidates are marked private to prevent accidental registry publication. No registry ownership or publication is assumed. `atm` and `ai-task-manager` are equivalent executable names. The package includes the native Rust server, static Next export, exact pinned Pi 1.12.0 and typebox dependencies bundled under the npm package, and trusted read/write bridge. Node remains an external prerequisite. The platform-specific package manifest binds the app version, platform, architecture, binary, static UI files, launcher code, trusted bridge, pinned lock and Pi entry. The CLI verifies checksums and rejects unsupported/tampered paths before starting; runtime startup never downloads code.
 

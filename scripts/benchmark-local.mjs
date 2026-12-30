@@ -13,6 +13,9 @@ import {setTimeout as sleep} from 'node:timers/promises';
 import {randomUUID} from 'node:crypto';
 
 if(process.argv.length!==4||process.versions.node!=='24.24.0')throw new Error('usage: Node 24.24.0 scripts/benchmark-local.mjs NATIVE_SERVER OUTPUT_JSON');
+// Keep the synthetic Git repository and native process permissions independent
+// of the CI runner's group-writable default umask.
+process.umask(0o022);
 const binary=path.resolve(process.argv[2]),output=path.resolve(process.argv[3]);
 const temp=fs.mkdtempSync(path.join(os.tmpdir(),'atm-benchmark-')),data=path.join(temp,'data'),repo=path.join(temp,'repo');
 let manager,ws,exited;

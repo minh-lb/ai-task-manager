@@ -34,7 +34,7 @@ Verify the design schema and requirement coverage with `python3 docs/contracts/c
 The package workflow builds offline-installable native candidates on Linux/macOS x64/arm64 and uploads verified tarballs as GitHub Actions artifacts when checks pass. It does not publish to npm or create a public release. Download the matching successful artifact, verify its SHA-256 sidecar, then install locally (Node 24.24.0 and Git 2.43+ required):
 
 ```sh
-npm install --global --offline --ignore-scripts ./ai-task-manager-0.1.0-linux-x64.tgz
+(umask 022; npm install --global --offline --ignore-scripts ./ai-task-manager-0.1.0-linux-x64.tgz)
 atm doctor
 atm start
 ```

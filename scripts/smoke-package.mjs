@@ -10,6 +10,9 @@ import {createInterface} from 'node:readline';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {createHash} from 'node:crypto';
 import {assertPersistedProject} from './package-smoke-contract.mjs';
+// npm extraction uses the installer umask; permissive runner defaults would
+// produce group/world-writable package paths rejected by the real CLI.
+process.umask(0o022);
 const artifact=path.resolve(process.argv[2]??'');assert.ok(process.argv.length===3);
 const expected=fs.readFileSync(`${artifact}.sha256`,'utf8').trim();assert.equal(expected,`${createHash('sha256').update(fs.readFileSync(artifact)).digest('hex')}  ${path.basename(artifact)}`);
 const temp=fs.mkdtempSync(path.join(os.tmpdir(),'atm-pkg-smoke-'));const prefix=path.join(temp,'prefix'),data=path.join(temp,'data');let child;let activeData=data;

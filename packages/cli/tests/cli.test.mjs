@@ -96,3 +96,28 @@ test('package staging refuses links and nonordinary input and preserves explicit
   assert.throws(()=>copyPackageFile(src,join(root,'bad-directory')),/ordinary/i);
   symlinkSync(src,join(root,'root-link'));assert.throws(()=>copyStaticExport(join(root,'root-link'),join(root,'bad-root')),/ordinary/i);
 });
+
+test('real offline npm install must use secure extraction umask for bundled package paths',async t=>{
+  const {spawnSync}=await import('node:child_process');
+  const source=fixture(t),scratch=mkdtempSync(join(tmpdir(),'atm-npm-mode-'));
+  t.after(()=>rmSync(scratch,{recursive:true,force:true}));
+  const pkg={name:'@atm/cli-permissions-test',version:'0.1.0',private:true,dependencies:{'@earendil-works/pi-coding-agent':'1.12.0'},bundleDependencies:['@earendil-works/pi-coding-agent'],files:['bin','lib','native','web','manifest.json','runtime-lock.json','bridge.ts']};
+  writeFileSync(join(source,'package.json'),JSON.stringify(pkg));
+  const npm=(args,cwd,mask)=>{
+    const prior=process.umask(mask);
+    try{
+      const result=spawnSync('npm',args,{cwd,encoding:'utf8',timeout:30000,maxBuffer:1024*1024});
+      assert.equal(result.status,0,`offline fixture npm ${args[0]} failed`);return result.stdout;
+    }finally{process.umask(prior);}
+  };
+  const packed=JSON.parse(npm(['pack','--offline','--ignore-scripts','--json','--cache',join(scratch,'pack-cache')],source,0o022));
+  assert.equal(packed.length,1);
+  const artifact=join(source,packed[0].filename);
+  const install=mask=>{
+    const prefix=join(scratch,`prefix-${mask}`);
+    npm(['install','--offline','--global','--ignore-scripts','--no-audit','--no-fund','--cache',join(scratch,`cache-${mask}`),'--prefix',prefix,artifact],scratch,mask);
+    return join(prefix,'lib/node_modules/@atm/cli-permissions-test');
+  };
+  const unsafe=install(0o002);assert.throws(()=>verifyManifest(unsafe),/unsafe/i);
+  const safe=install(0o022);assert.equal(verifyManifest(safe).version,'0.1.0');
+});
