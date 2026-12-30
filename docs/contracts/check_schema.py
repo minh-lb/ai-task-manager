@@ -50,6 +50,9 @@ execute("INSERT INTO goal_versions(id,task_id,version,content_json,content_hash,
 rejects("approval outside current draft","INSERT INTO goal_approvals VALUES ('t','g2',?,'operator',?)",(digest,now))
 rejects("lock must match execution fence","INSERT INTO repo_locks(common_dir_key,execution_id,claim_token,acquired_at) VALUES ('/repo2/.git','e','wrong',?)",(now,))
 rejects("acceptance must match execution goal","INSERT INTO manual_acceptances VALUES ('ma','e',?,?,'accept',NULL,'operator',?)",('b'*64,digest,now))
+rejects("acceptance requires frozen candidate", "INSERT INTO manual_acceptances VALUES ('ma2','e',?,?,'accept',NULL,'operator',?)",(digest,digest,now))
+rejects("completion requires candidate and final step", "UPDATE executions SET status='COMPLETED',stopped_confirmed=1 WHERE id='e'")
+
 rejects("execution snapshot immutable","UPDATE executions SET snapshot_json=? WHERE id='e'", ('{"replaced":true}',))
 execute("INSERT INTO jobs(id,task_id,kind,status,request_json,created_at,updated_at) VALUES ('j','t','goal_generate','RUNNING','{}',?,?)",(now,now))
 rejects("duplicate active goal job","INSERT INTO jobs(id,task_id,kind,status,request_json,created_at,updated_at) VALUES ('j2','t','goal_revise','QUEUED','{}',?,?)",(now,now))

@@ -199,3 +199,56 @@ pub struct ScopeRevision {
     pub execution: ExecutionSelection,
     pub feedback: Option<String>,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AcceptanceDecision {
+    Accept,
+    Reject,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AcceptanceCommand {
+    pub revision: i64,
+    pub execution_id: String,
+    pub goal_hash: String,
+    pub candidate_digest: String,
+    pub decision: AcceptanceDecision,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AcceptanceRepository {
+    pub repository_id: String,
+    pub workspace_path: String,
+    pub working_branch: String,
+    pub base_commit: String,
+    pub result_commit: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AcceptanceEvidence {
+    pub id: String,
+    pub step_run_id: String,
+    #[serde(rename = "type")]
+    pub evidence_type: String,
+    pub result: String,
+    pub artifact_id: String,
+    pub sha256: String,
+    pub byte_size: i64,
+    pub criterion_ids: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AcceptanceDetail {
+    pub task_id: String,
+    pub revision: i64,
+    pub execution_id: String,
+    pub goal_hash: String,
+    pub candidate_digest: String,
+    pub workspace_digest: String,
+    pub pending_criteria: Vec<crate::goals::Criterion>,
+    pub repositories: Vec<AcceptanceRepository>,
+    pub evidence: Vec<AcceptanceEvidence>,
+}
