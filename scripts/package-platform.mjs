@@ -7,10 +7,10 @@ import {fileURLToPath} from 'node:url';
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {verifyManifest} from '../packages/cli/lib/cli.mjs';
+import {copyPackageFile as copy,copyStaticExport} from './package-stage.mjs';
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 function sha(file){return createHash('sha256').update(fs.readFileSync(file)).digest('hex');}
 function write(p,value){fs.writeFileSync(p,JSON.stringify(value,null,2)+'\n',{mode:0o644});}
-function copy(src,dst,mode=0o644){fs.mkdirSync(path.dirname(dst),{recursive:true});fs.copyFileSync(src,dst,fs.constants.COPYFILE_EXCL);fs.chmodSync(dst,mode);}
 function listStatic(root,rel='web'){
  const out=[];for(const ent of fs.readdirSync(path.join(root,rel),{withFileTypes:true})){
   const p=`${rel}/${ent.name}`;if(ent.isDirectory())out.push(...listStatic(root,p));else if(ent.isFile())out.push(p);else throw new Error('Static export contains a link or unsupported file type');
@@ -22,6 +22,8 @@ if(!outputArg||!binaryArg||!webArg||process.argv.length!==5)throw new Error('usa
 if(!['linux','darwin'].includes(process.platform)||!['x64','arm64'].includes(process.arch)||process.versions.node!=='24.24.0')throw new Error('Build on the supported native platform with Node 24.24.0');
 const version=JSON.parse(fs.readFileSync(path.join(repo,'package.json'),'utf8')).version;
 const runtime=path.join(repo,'runtime/pi'),base=JSON.parse(fs.readFileSync(path.join(runtime,'package.json'),'utf8'));
+// The trusted native/package dependency staging step must not inherit a permissive runner umask.
+process.umask(0o022);
 const output=path.resolve(outputArg),bin=path.resolve(binaryArg),web=path.resolve(webArg);fs.mkdirSync(output,{recursive:true});
 const artifact=`ai-task-manager-${version}-${process.platform}-${process.arch}.tgz`;
 if(fs.existsSync(path.join(output,artifact))||fs.existsSync(path.join(output,`${artifact}.sha256`)))throw new Error('Refusing to overwrite an existing package artifact');
@@ -37,7 +39,7 @@ try{
  copy(path.join(runtime,'bridge.ts'),path.join(stage,'bridge.ts'));
  copy(path.join(repo,'docs/PACKAGING.md'),path.join(stage,'README.md'));
  copy(bin,path.join(stage,'native/atm-server'),0o755);
- fs.cpSync(web,path.join(stage,'web'),{recursive:true,errorOnExist:true,force:false,dereference:false});
+ copyStaticExport(web,path.join(stage,'web'));
  const files={};for(const rel of [...listStatic(stage),'native/atm-server','bridge.ts','runtime-lock.json','README.md','bin/atm.mjs','lib/cli.mjs','node_modules/@earendil-works/pi-coding-agent/package.json','node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js'].sort())files[rel]=sha(path.join(stage,rel));
  write(path.join(stage,'manifest.json'),{schema:1,version,platform:process.platform,arch:process.arch,node:'24.24.0',pi:'1.12.0',files});
  verifyManifest(stage);

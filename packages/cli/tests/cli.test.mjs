@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync, symlinkSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
@@ -60,4 +60,39 @@ test('package persistence assertion requires the flat project detail contract',a
   await assert.rejects(assertPersistedProject(response({...project,id:'other'}),project.id,project.name));
   await assert.rejects(assertPersistedProject(response({...project,name:'wrong'}),project.id,project.name));
   await assert.rejects(assertPersistedProject(response(project,404),project.id,project.name));
+});
+
+test('packaging copies permissive-umask static output safely without weakening installed manifest guards',async t=>{
+  const {copyStaticExport}=await import('../../../scripts/package-stage.mjs');
+  const root=fixture(t),source=mkdtempSync(join(tmpdir(),'atm-static-build-'));
+  t.after(()=>rmSync(source,{recursive:true,force:true}));
+  const paths=['index.html','csp.txt','_next/static/chunks/fixture.js'];
+  const oldMask=process.umask(0);
+  try{
+    for(const rel of paths){const full=join(source,rel);mkdirSync(dirname(full),{recursive:true,mode:0o777});writeFileSync(full,`generated:${rel}`,{mode:0o666});}
+    chmodSync(source,0o777);
+    rmSync(join(root,'web'),{recursive:true});
+    copyStaticExport(source,join(root,'web'));
+  }finally{process.umask(oldMask);}
+  const manifest=JSON.parse(readFileSync(join(root,'manifest.json'),'utf8'));
+  for(const rel of paths)manifest.files[`web/${rel}`]=createHash('sha256').update(readFileSync(join(source,rel))).digest('hex');
+  writeFileSync(join(root,'manifest.json'),JSON.stringify(manifest));
+  assert.equal(verifyManifest(root).version,'0.1.0');
+  assert.equal(statSync(join(root,'web')).mode&0o777,0o755);
+  assert.equal(statSync(join(root,'web',paths[2])).mode&0o777,0o644);
+  assert.equal(statSync(join(source,paths[2])).mode&0o777,0o666);
+  chmodSync(join(root,'web',paths[2]),0o664);
+  assert.throws(()=>verifyManifest(root),/unsafe/i);
+});
+
+test('package staging refuses links and nonordinary input and preserves explicit executable mode',async t=>{
+  const {copyStaticExport,copyPackageFile}=await import('../../../scripts/package-stage.mjs');
+  const root=mkdtempSync(join(tmpdir(),'atm-stage-mode-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const src=join(root,'build');mkdirSync(src);const ordinary=join(src,'binary');writeFileSync(ordinary,'synthetic',{mode:0o777});
+  copyPackageFile(ordinary,join(root,'native/atm-server'),0o755);
+  assert.equal(statSync(join(root,'native/atm-server')).mode&0o777,0o755);
+  symlinkSync(ordinary,join(src,'link'));assert.throws(()=>copyStaticExport(src,join(root,'bad-tree')),/link/i);
+  assert.throws(()=>copyPackageFile(join(src,'link'),join(root,'bad-file')),/ordinary/i);
+  assert.throws(()=>copyPackageFile(src,join(root,'bad-directory')),/ordinary/i);
+  symlinkSync(src,join(root,'root-link'));assert.throws(()=>copyStaticExport(join(root,'root-link'),join(root,'bad-root')),/ordinary/i);
 });
