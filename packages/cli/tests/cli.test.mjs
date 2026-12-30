@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync, symlinkSync, statSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, chmodSync, symlinkSync, statSync, realpathSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
@@ -149,7 +149,10 @@ test('package smoke uses a private short fixture when canonical temp base cannot
 
 test('Node preflight and doctor reject writable executables before executing the version probe',async t=>{
   const {checkedNodeExecutable,doctor}=await import('../lib/cli.mjs');
-  const root=fixture(t),node=join(root,'fixture-node'),marker=join(root,'version-probe');
+  const root=fixture(t),alias=join(root,'parent-alias'),marker=join(root,'version-probe');
+  // macOS temp roots may use /var (alias of /private/var). Force the
+  // same distinction on every native runner, including Linux.
+  symlinkSync(root,alias);const node=join(alias,'fixture-node');
   writeFileSync(node,`#!/bin/sh\nprintf 'called' > '${marker}'\nprintf 'v24.24.0\\n'\n`,{mode:0o700});
   for(const mode of [0o770,0o707]){
     chmodSync(node,mode);
@@ -160,7 +163,7 @@ test('Node preflight and doctor reject writable executables before executing the
     assert.throws(()=>statSync(marker),{code:'ENOENT'});
   }
   chmodSync(node,0o700);
-  assert.equal(checkedNodeExecutable(node,root),node);
+  assert.equal(checkedNodeExecutable(node,root),realpathSync(node));
   assert.equal(readFileSync(marker,'utf8'),'called');
   assert.equal(doctor(root,node).find(c=>c.name==='node').status,'ok');
 });
@@ -169,8 +172,10 @@ test('CI stages only the exact trusted tool-cache Node, retaining bytes and orig
   const root=mkdtempSync(join(tmpdir(),'atm-node-cache-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
   const cache=join(root,'cache'),runnerTemp=join(root,'runner-temp');
   mkdirSync(runnerTemp,{mode:0o700});
-  const source=join(cache,'node','24.24.0',process.arch,'bin','node');
-  mkdirSync(dirname(source),{recursive:true});
+  const actual=join(cache,'node','24.24.0',process.arch,'bin','node');
+  mkdirSync(dirname(actual),{recursive:true});
+  const alias=join(root,'cache-alias');symlinkSync(cache,alias);
+  const source=join(alias,'node','24.24.0',process.arch,'bin','node');
   writeFileSync(source,"#!/bin/sh\nprintf 'v24.24.0\\n'\n",{mode:0o700});
   chmodSync(source,0o777);
   const result=prepareTrustedSmokeNode({source,toolCache:cache,runnerTemp});
@@ -180,6 +185,12 @@ test('CI stages only the exact trusted tool-cache Node, retaining bytes and orig
   assert.equal(statSync(dirname(result.executable)).mode&0o777,0o700);
   assert.throws(()=>prepareTrustedSmokeNode({source:result.executable,toolCache:cache,runnerTemp}),/tool cache/i);
   chmodSync(source,0o755);
-  const safe=prepareTrustedSmokeNode({source,toolCache:cache,runnerTemp});
-  assert.equal(safe.copied,false);assert.equal(safe.executable,source);
+  const safe=prepareTrustedSmokeNode({source,toolCache:alias,runnerTemp});
+  assert.equal(safe.copied,false);assert.equal(safe.executable,realpathSync(source));
+  // A spelling alias of the cache root is fine; an executable symlink
+  // escaping that canonical cache entry must still be refused.
+  const outside=join(root,'outside-node');
+  writeFileSync(outside,readFileSync(source),{mode:0o700});
+  rmSync(actual);symlinkSync(outside,actual);
+  assert.throws(()=>prepareTrustedSmokeNode({source,toolCache:alias,runnerTemp}),/tool cache/i);
 });
