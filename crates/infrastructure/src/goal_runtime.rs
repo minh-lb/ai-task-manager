@@ -10,7 +10,7 @@ use crate::{
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::watch, time::Instant};
 
-type Outcome = std::result::Result<String, &'static str>;
+pub(crate) type Outcome = std::result::Result<String, &'static str>;
 const MAX_PROPOSAL: usize = 256 * 1024;
 fn goal_prompt(req: &Proposal) -> std::result::Result<String, &'static str> {
     // Never serialize MaterialContext itself (contains host paths, agent
@@ -50,13 +50,13 @@ fn rpc_error(e: RpcError) -> &'static str {
         _ => "PROPOSAL_RUNTIME_FAILED",
     }
 }
-struct RunResult {
-    outcome: Outcome,
-    intent: bool,
-    proof: ShutdownProof,
+pub(crate) struct RunResult {
+    pub(crate) outcome: Outcome,
+    pub(crate) intent: bool,
+    pub(crate) proof: ShutdownProof,
 }
 impl RunResult {
-    fn before_launch(code: &'static str) -> Self {
+    pub(crate) fn before_launch(code: &'static str) -> Self {
         Self {
             outcome: Err(code),
             intent: false,
@@ -64,15 +64,15 @@ impl RunResult {
         }
     }
 }
-struct PromptRun<'a> {
-    jid: &'a str,
-    provider: &'a MaterialProvider,
-    revision: i64,
-    bundle: &'a RuntimeBundle,
-    bridge: &'a Bridge,
-    text: &'a str,
-    deadline: Instant,
-    grace: Duration,
+pub(crate) struct PromptRun<'a> {
+    pub(crate) jid: &'a str,
+    pub(crate) provider: &'a MaterialProvider,
+    pub(crate) revision: i64,
+    pub(crate) bundle: &'a RuntimeBundle,
+    pub(crate) bridge: &'a Bridge,
+    pub(crate) text: &'a str,
+    pub(crate) deadline: Instant,
+    pub(crate) grace: Duration,
 }
 impl Database {
     /// Server shutdown: request cancellation, allow supervisors to prove stop,
@@ -136,11 +136,11 @@ impl Database {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
-    async fn pi_job_active(&self, id: &str) -> bool {
+    pub(crate) async fn pi_job_active(&self, id: &str) -> bool {
         sqlx::query_scalar::<_,i64>("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=? AND runtime_kind='pi' AND status='RUNNING' AND cancel_requested=0)")
             .bind(id).fetch_one(self.pool()).await.is_ok_and(|v|v==1)
     }
-    async fn run_pi_prompt(&self, r: PromptRun<'_>) -> RunResult {
+    pub(crate) async fn run_pi_prompt(&self, r: PromptRun<'_>) -> RunResult {
         if !self.pi_job_active(r.jid).await {
             return RunResult::before_launch("PROPOSAL_CANCELLED");
         }

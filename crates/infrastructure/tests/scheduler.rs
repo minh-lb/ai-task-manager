@@ -2044,3 +2044,391 @@ if [ "$1" = "--version" ]; then printf 'v24.24.0\n'; else exit 42; fi
     let secrets_in_job:i64=sqlx::query_scalar("SELECT count(*) FROM jobs WHERE request_json LIKE '%fixture-not-a-secret%' OR result_json LIKE '%fixture-not-a-secret%' OR error_code LIKE '%fixture-not-a-secret%'").fetch_one(f.db.pool()).await.unwrap();
     assert_eq!(secrets_in_job, 0);
 }
+
+#[tokio::test]
+async fn chat_session_scope_history_and_readonly_fixture() {
+    use atm_application::chat::{
+        ChatMessageQuery, ChatSend, ChatSessionCreate, ChatSessionQuery, JobDetail,
+    };
+    use atm_infrastructure::catalog::CatalogError;
+    let f = Fixture::new().await;
+    let selection = |ids: Vec<String>| ChatSessionCreate {
+        project_id: f.project.clone(),
+        repository_ids: ids,
+        agent_version_id: f.agent.clone(),
+    };
+    assert!(
+        f.db.create_chat_session(
+            selection(vec![f.repos[0].clone(), f.repos[0].clone()]),
+            "chat-dup"
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        f.db.create_chat_session(
+            selection(vec![f.repos[0].clone(), f.alias.clone()]),
+            "chat-alias"
+        )
+        .await
+        .is_err()
+    );
+    let s =
+        f.db.create_chat_session(
+            selection(vec![f.repos[0].clone(), f.repos[1].clone()]),
+            "chat-create",
+        )
+        .await
+        .unwrap();
+    let same =
+        f.db.create_chat_session(
+            selection(vec![f.repos[1].clone(), f.repos[0].clone()]),
+            "chat-create",
+        )
+        .await
+        .unwrap();
+    assert_eq!(s.id, same.id);
+    assert!(
+        f.db.create_chat_session(selection(vec![f.repos[2].clone()]), "chat-create")
+            .await
+            .is_err()
+    );
+    let count =
+        f.db.list_chat_sessions(ChatSessionQuery {
+            project_id: Some(f.project.clone()),
+            cursor: None,
+            limit: Some(1),
+        })
+        .await
+        .unwrap()
+        .items
+        .len();
+    assert_eq!(count, 1);
+    assert!(matches!(
+        f.db.start_chat_job(
+            &s.id,
+            ChatSend {
+                text: "inspect".into()
+            },
+            "chat-real",
+            false
+        )
+        .await,
+        Err(CatalogError::RuntimeUnavailable)
+    ));
+    assert!(
+        f.db.list_chat_messages(
+            &s.id,
+            ChatMessageQuery {
+                before: None,
+                limit: None
+            }
+        )
+        .await
+        .unwrap()
+        .items
+        .is_empty()
+    );
+    let job =
+        f.db.start_chat_job(
+            &s.id,
+            ChatSend {
+                text: "inspect".into(),
+            },
+            "chat-send",
+            true,
+        )
+        .await
+        .unwrap();
+    let replay =
+        f.db.start_chat_job(
+            &s.id,
+            ChatSend {
+                text: "inspect".into(),
+            },
+            "chat-send",
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(job.id, replay.id);
+    assert!(
+        f.db.start_chat_job(
+            &s.id,
+            ChatSend {
+                text: "different".into()
+            },
+            "chat-send",
+            true
+        )
+        .await
+        .is_err()
+    );
+    for _ in 0..200 {
+        if f.db.get_chat_job(&job.id).await.unwrap().status == "SUCCEEDED" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let result = f.db.get_chat_job(&job.id).await.unwrap();
+    assert_eq!(result.status, "SUCCEEDED");
+    assert!(
+        result
+            .result
+            .unwrap()
+            .content
+            .contains("Development fixture only")
+    );
+    assert!(matches!(
+        f.db.get_any_job(&job.id).await.unwrap(),
+        JobDetail::Chat(_)
+    ));
+    let messages =
+        f.db.list_chat_messages(
+            &s.id,
+            ChatMessageQuery {
+                before: None,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].role, "user");
+    assert_eq!(messages[0].content, "inspect");
+    assert_eq!(messages[1].role, "assistant");
+    assert_eq!(messages[1].status, "completed");
+    let page =
+        f.db.list_chat_messages(
+            &s.id,
+            ChatMessageQuery {
+                before: None,
+                limit: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.items[0].sequence, 2);
+    let earlier =
+        f.db.list_chat_messages(
+            &s.id,
+            ChatMessageQuery {
+                before: page.next_before,
+                limit: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(earlier.items[0].sequence, 1);
+    assert!(
+        sqlx::query("UPDATE chat_sessions SET selected_repos_json='[]' WHERE id=?")
+            .bind(&s.id)
+            .execute(f.db.pool())
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE chat_messages SET content='rewritten' WHERE id=?")
+            .bind(&messages[0].id)
+            .execute(f.db.pool())
+            .await
+            .is_err()
+    );
+    let tasks: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks")
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(tasks, 0);
+    // Changing an existing repository's branch/config cannot silently expand
+    // a session's fixed physical scope; the user must create a new session.
+    git(&f.temp.path().join("repo0"), &["branch", "new-scope"]);
+    sqlx::query(
+        "UPDATE repositories SET default_branch='new-scope',revision=revision+1 WHERE id=?",
+    )
+    .bind(&f.repos[0])
+    .execute(f.db.pool())
+    .await
+    .unwrap();
+    assert!(matches!(
+        f.db.start_chat_job(
+            &s.id,
+            ChatSend {
+                text: "new scope?".into()
+            },
+            "chat-changed-scope",
+            true
+        )
+        .await,
+        Err(CatalogError::MaterialChanged)
+    ));
+    assert_eq!(
+        f.db.list_chat_messages(
+            &s.id,
+            ChatMessageQuery {
+                before: None,
+                limit: None
+            }
+        )
+        .await
+        .unwrap()
+        .items
+        .len(),
+        2
+    );
+}
+#[tokio::test]
+async fn chat_cancel_and_restart_preserve_pending_history() {
+    use atm_application::chat::{ChatMessageQuery, ChatSessionCreate};
+    let f = Fixture::new().await;
+    let s =
+        f.db.create_chat_session(
+            ChatSessionCreate {
+                project_id: f.project.clone(),
+                repository_ids: vec![f.repos[0].clone()],
+                agent_version_id: f.agent.clone(),
+            },
+            "chat-cancel-session",
+        )
+        .await
+        .unwrap();
+    let now = Utc::now().to_rfc3339();
+    let jid = atm_domain::Id::new().to_string();
+    let assistant = atm_domain::Id::new().to_string();
+    // Explicit durable test setup, no real provider process.
+    sqlx::query("INSERT INTO jobs(id,chat_session_id,kind,status,request_json,created_at,updated_at,runtime_kind) VALUES(?,?,'chat','QUEUED','{}',?,?,'pi')").bind(&jid).bind(&s.id).bind(&now).bind(&now).execute(f.db.pool()).await.unwrap();
+    sqlx::query("INSERT INTO chat_messages(id,session_id,sequence,role,content,created_at,status,job_id) VALUES(?,?,1,'assistant','',?,'pending',?)").bind(&assistant).bind(&s.id).bind(&now).bind(&jid).execute(f.db.pool()).await.unwrap();
+    let canceled = f.db.cancel_chat_job(&s.id, "chat-cancel").await.unwrap();
+    assert_eq!(canceled.status, "CANCELLED");
+    assert_eq!(
+        f.db.cancel_chat_job(&s.id, "chat-cancel").await.unwrap().id,
+        jid
+    );
+    assert!(
+        sqlx::query("UPDATE chat_messages SET status='completed',content='late result' WHERE id=?")
+            .bind(&assistant)
+            .execute(f.db.pool())
+            .await
+            .is_err()
+    );
+    let second = atm_domain::Id::new().to_string();
+    let assistant2 = atm_domain::Id::new().to_string();
+    sqlx::query("INSERT INTO jobs(id,chat_session_id,kind,status,request_json,created_at,updated_at,runtime_kind) VALUES(?,?,'chat','QUEUED','{}',?,?,'pi')").bind(&second).bind(&s.id).bind(&now).bind(&now).execute(f.db.pool()).await.unwrap();
+    sqlx::query("INSERT INTO chat_messages(id,session_id,sequence,role,content,created_at,status,job_id) VALUES(?,?,2,'assistant','',?,'pending',?)").bind(&assistant2).bind(&s.id).bind(&now).bind(&second).execute(f.db.pool()).await.unwrap();
+    sqlx::query("UPDATE jobs SET status='RUNNING' WHERE id=?")
+        .bind(&second)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    f.db.begin_pi_job_launch(&second).await.unwrap();
+    f.db.close().await;
+    let reopened = Database::open(f.dir.path()).await.unwrap();
+    let history = reopened
+        .list_chat_messages(
+            &s.id,
+            ChatMessageQuery {
+                before: None,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(history[0].status, "cancelled");
+    assert_eq!(history[1].status, "interrupted");
+    assert!(history[1].content.is_empty());
+    let runtime: (String, i64) =
+        sqlx::query_as("SELECT status,stopped_confirmed FROM jobs WHERE id=?")
+            .bind(&second)
+            .fetch_one(reopened.pool())
+            .await
+            .unwrap();
+    assert_eq!(runtime, ("INTERRUPTED".into(), 0));
+    assert!(sqlx::query("INSERT INTO jobs(id,chat_session_id,kind,status,request_json,created_at,updated_at,runtime_kind) VALUES(?,?,'chat','QUEUED','{}',?,?,'pi')").bind(atm_domain::Id::new().to_string()).bind(&s.id).bind(&now).bind(&now).execute(reopened.pool()).await.is_err());
+}
+
+#[tokio::test]
+async fn chat_bridge_production_live_read_only_job() {
+    use atm_application::chat::ChatSessionCreate;
+    use atm_infrastructure::{pi_bridge::Bridge, readonly_git::ChatReadBroker};
+    let f = Fixture::new().await;
+    let source = f.temp.path().join("repo0");
+    std::fs::write(source.join("context.txt"), "chat committed").unwrap();
+    git(&source, &["add", "context.txt"]);
+    commit(&source, "chat");
+    let s =
+        f.db.create_chat_session(
+            ChatSessionCreate {
+                project_id: f.project.clone(),
+                repository_ids: vec![f.repos[0].clone()],
+                agent_version_id: f.agent.clone(),
+            },
+            "chat-broker-session",
+        )
+        .await
+        .unwrap();
+    // Reuse the same canonical material builder in this isolated test fixture.
+    let t =
+        f.db.create_task(
+            TaskCreate {
+                title: "material fixture".into(),
+                instructions: "chat context".into(),
+                project_id: f.project.clone(),
+                repository_ids: vec![f.repos[0].clone()],
+                execution: ExecutionSelection::SingleAgent {
+                    agent_version_id: f.agent.clone(),
+                },
+                priority: Priority::Normal,
+                start_mode: StartMode::Manual,
+            },
+            "chat-material-fixture",
+        )
+        .await
+        .unwrap();
+    let (_, mut material) = f.db.resolve_goal_material(&t.id).await.unwrap();
+    material.task_id = s.id.clone();
+    let jid = atm_domain::Id::new().to_string();
+    let user = atm_domain::Id::new().to_string();
+    let assistant = atm_domain::Id::new().to_string();
+    let now = Utc::now().to_rfc3339();
+    let req = serde_json::json!({"sessionId":s.id,"userMessageId":user,"assistantMessageId":assistant,"material":material,"providerRevision":null,"history":[]});
+    sqlx::query("INSERT INTO jobs(id,chat_session_id,kind,status,request_json,created_at,updated_at) VALUES(?,?,'chat','QUEUED',?,?,?)").bind(&jid).bind(&s.id).bind(req.to_string()).bind(&now).bind(&now).execute(f.db.pool()).await.unwrap();
+    sqlx::query("INSERT INTO chat_messages(id,session_id,sequence,role,content,created_at,status,job_id) VALUES(?,?,1,'user','chat context',?,'completed',?)").bind(&user).bind(&s.id).bind(&now).bind(&jid).execute(f.db.pool()).await.unwrap();
+    sqlx::query("INSERT INTO chat_messages(id,session_id,sequence,role,content,created_at,status,job_id) VALUES(?,?,2,'assistant','',?,'pending',?)").bind(&assistant).bind(&s.id).bind(&now).bind(&jid).execute(f.db.pool()).await.unwrap();
+    sqlx::query("UPDATE jobs SET status='RUNNING' WHERE id=?")
+        .bind(&jid)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    let broker = ChatReadBroker::open_until(
+        &f.db,
+        &jid,
+        tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+    )
+    .await
+    .unwrap();
+    std::fs::write(source.join("context.txt"), "dirty").unwrap();
+    assert_eq!(
+        broker.read(&f.repos[0], "context.txt").await.unwrap().bytes,
+        b"chat committed"
+    );
+    assert!(broker.read(&f.repos[1], "context.txt").await.is_err());
+    if std::env::var_os("ATM_TEST_PI_SOCKET").is_some() {
+        let bridge = Bridge::for_chat(broker, std::time::Duration::from_secs(30)).unwrap();
+        assert_eq!(bridge.tool_names(), "atm_read,atm_list"); // even Developer selection
+        bridge.verify_readable(&f.repos[0]).await.unwrap();
+        assert!(bridge.verify_readable(&f.repos[1]).await.is_err());
+        f.db.cancel_chat_job(&s.id, "chat-close").await.unwrap();
+        assert!(bridge.verify_readable(&f.repos[0]).await.is_err());
+        bridge.revoke().await.unwrap();
+    } else {
+        f.db.cancel_chat_job(&s.id, "chat-close").await.unwrap();
+        assert!(broker.read(&f.repos[0], "context.txt").await.is_err());
+        drop(broker);
+    }
+    assert_eq!(std::fs::read(source.join("context.txt")).unwrap(), b"dirty");
+    assert_eq!(
+        f.db.get_task(&t.id).await.unwrap().item.revision,
+        t.revision
+    );
+}

@@ -137,11 +137,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await?;
-    if !db
-        .drain_pi_goal_jobs(std::time::Duration::from_secs(30))
-        .await
-        .unwrap_or(false)
-    {
+    let grace = std::time::Duration::from_secs(30);
+    let (goal_stopped, chat_stopped) =
+        tokio::join!(db.drain_pi_goal_jobs(grace), db.drain_pi_chat_jobs(grace));
+    if !goal_stopped.unwrap_or(false) || !chat_stopped.unwrap_or(false) {
         eprintln!(
             "Some read-only runtime jobs have no confirmed stop; restart recovery will retain their fences."
         );

@@ -2,7 +2,7 @@ use super::{
     ApiError, AppState, ErrorResponse,
     catalog::{id, json, key},
 };
-use atm_application::{goals::*, tasks::Task};
+use atm_application::{chat::JobDetail, goals::*, tasks::Task};
 use atm_infrastructure::catalog::CatalogError;
 use axum::{
     Json, Router,
@@ -104,10 +104,10 @@ pub async fn approve(
             .await?,
     ))
 }
-#[utoipa::path(get,path="/api/v1/jobs/{id}",params(("id"=String,Path)),responses((status=200,body=GoalJob),(status=401,body=ErrorResponse),(status=403,body=ErrorResponse),(status=404,body=ErrorResponse),(status=503,body=ErrorResponse)))]
+#[utoipa::path(get,path="/api/v1/jobs/{id}",params(("id"=String,Path)),responses((status=200,body=JobDetail),(status=401,body=ErrorResponse),(status=403,body=ErrorResponse),(status=404,body=ErrorResponse),(status=503,body=ErrorResponse)))]
 pub async fn get_job(
     State(s): State<AppState>,
     Path(raw): Path<String>,
-) -> Result<Json<GoalJob>, ApiError> {
-    Ok(Json(s.db.get_goal_job(&id(&raw)?).await?))
+) -> Result<Json<JobDetail>, ApiError> {
+    Ok(Json(s.db.get_any_job(&id(&raw)?).await?))
 }

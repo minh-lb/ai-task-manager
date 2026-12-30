@@ -24,7 +24,7 @@ node --check poc/app.js
 node --test poc/tests/goal-workflow.test.cjs
 ```
 
-The production backend includes the task/Goal approval flow, repository and settings catalog, durable scheduling primitives, scoped Git workspaces, and the Linux approved-check Docker broker. Goal generation can be explicitly enabled with the pinned Pi runtime below. Workflow execution, Chat and the complete UI still require subsequent milestones; this is not a finished release.
+The production backend includes the task/Goal approval flow, repository and settings catalog, durable scheduling primitives, scoped Git workspaces, and the Linux approved-check Docker broker. Goal generation can be explicitly enabled with the pinned Pi runtime below. The read-only Chat backend also uses the opted-in Pi runtime. Workflow execution and the complete UI still require subsequent milestones; this is not a finished release.
 
 Verify the design schema and requirement coverage with `python3 docs/contracts/check_schema.py` and `python3 docs/contracts/check_traceability.py`. GitHub Actions verifies the design, native Rust targets and web browser tests, including the Linux Docker boundary and pinned Pi fixtures.
 
@@ -76,4 +76,8 @@ cargo run --locked -p atm-server -- \
 
 Configure an allowed provider, model, API credential and Agent through the authenticated local settings API. Provider credentials are write-only; never put keys in command-line arguments or source code. Without the explicit runtime paths and a configured selected provider, real Goal generation is unavailable. The runtime uses a scoped read-only bridge over private Unix IPC, bound to the exact committed materials. It does not execute Tasks or approve Goals. The explicit development-only `--dev-fake-goals` switch cannot be combined with the real runtime and creates nonapprovable fixture proposals.
 
-Local or hosted synthetic loopback tests verify RPC framing, private launcher and scoped bridge behavior; they are not an authorized real-provider smoke test. Deployment/packaging and the full workflow and Chat paths remain incomplete. Do not treat this preview as release-ready.
+Local or hosted synthetic loopback tests verify RPC framing, private launcher and scoped bridge behavior; they are not an authorized real-provider smoke test. Deployment/packaging, full workflow execution and the complete Chat UI remain incomplete. Do not treat this preview as release-ready.
+
+## Read-only Chat API (development preview)
+
+The authenticated backend supports listing/creating scoped Chat sessions, paginated message history, asynchronous send and cancel, and job status through the existing jobs endpoint. Session project, repositories (including physical identity and branch) and Agent version are immutable; changing scope creates a new session. Every message pins selected committed Git content, uses only read/list tools (including when the selected Agent is a Developer), and cannot modify Tasks or approve Goals. The shared read-only runtime cap applies to Chat and Goal proposals. Real messaging needs the trusted runtime and selected configured provider credential. The browser Chat experience is completed in the UI milestone.
