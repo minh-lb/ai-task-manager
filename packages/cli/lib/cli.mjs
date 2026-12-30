@@ -18,7 +18,7 @@ export function defaultDataDir(env=process.env,platform=process.platform){
 }
 export function parseArgs(args){
   const [command,...rest]=args.length?args:['start'];
-  if(!['start','status','stop','doctor','skill','--help','-h','--version'].includes(command))throw new Error('Unsupported command; see atm --help');
+  if(!['start','status','stop','doctor','skill','backup','restore','--help','-h','--version'].includes(command))throw new Error('Unsupported command; see atm --help');
   const result={command,dataDir:undefined,port:0,json:false,skillArgs:[]};let skillPos=[];
   for(let i=0;i<rest.length;i++){
     const flag=rest[i];
@@ -26,6 +26,8 @@ export function parseArgs(args){
     else if(flag==='--port'&&command==='start'&&!result.portSet&&/^\d{1,5}$/.test(rest[i+1]??'')&&Number(rest[i+1])<=65535){result.port=Number(rest[++i]);result.portSet=true;}
     else if(flag==='--json'&&command==='doctor'&&!result.json)result.json=true;
     else if(command==='skill'&&(!flag.startsWith('--')||flag==='--trust'))skillPos.push(flag);
+    else if(command==='backup'&&flag==='--include-credentials'&&!result.includeCredentials)result.includeCredentials=true;
+    else if(['backup','restore'].includes(command)&&!flag.startsWith('--')&&result.archive===undefined)result.archive=flag;
     else throw new Error(`Invalid arguments for ${command}; see atm --help`);
   }
   if(command==='skill'){
@@ -33,6 +35,7 @@ export function parseArgs(args){
     else if(skillPos.length===3&&skillPos[0]==='import'&&skillPos[1]&&!skillPos[1].startsWith('--')&&skillPos[2]==='--trust')result.skillArgs=['skill','import',skillPos[1],'--trust'];
     else throw new Error('Use atm skill list or atm skill import PATH --trust');
   }
+  if(['backup','restore'].includes(command)&&(!result.archive||(command==='restore'&&!result.dataDir)))throw new Error('Use atm backup DEST [--include-credentials] or atm restore ARCHIVE --data-dir FRESH_DIR');
   if(['--help','-h','--version'].includes(command)&&rest.length)throw new Error('Unexpected arguments');
   delete result.portSet;return result;
 }
@@ -111,7 +114,7 @@ export function doctor(root){
   return checks;
 }
 function runForeground(bin,args){return new Promise((resolve,reject)=>{const child=spawn(bin,args,{stdio:'inherit'});const interrupt=()=>{if(child.exitCode===null)child.kill('SIGINT');};process.on('SIGINT',interrupt);process.on('SIGTERM',interrupt);const clean=()=>{process.off('SIGINT',interrupt);process.off('SIGTERM',interrupt);};child.once('error',e=>{clean();reject(e);});child.once('exit',(code,signal)=>{clean();resolve(code??(signal?1:0));});});}
-const HELP=`AI Task Manager\natm start [--data-dir DIR] [--port PORT]\natm status [--data-dir DIR]\natm stop [--data-dir DIR]\natm doctor [--json]\natm skill list | atm skill import PATH --trust\nStart is foreground. Stop uses only the private current-instance control socket.`;
+const HELP=`AI Task Manager\natm start [--data-dir DIR] [--port PORT]\natm status [--data-dir DIR]\natm stop [--data-dir DIR]\natm doctor [--json]\natm skill list | atm skill import PATH --trust\natm backup DEST [--data-dir DIR] [--include-credentials]\natm restore ARCHIVE --data-dir FRESH_DIR\nStart is foreground. Stop uses only the private current-instance control socket.`;
 export async function main(root,args){
   const options=parseArgs(args);if(['--help','-h'].includes(options.command)){console.log(HELP);return 0;}
   if(options.command==='--version'){console.log(readJson(fs.realpathSync(root),'package.json').version);return 0;}
@@ -127,8 +130,13 @@ export async function main(root,args){
       await sleep(250);
     }throw new Error('Shutdown has not been confirmed; no PID was signalled. Check atm status/recovery.');
   }
-  const canonical=fs.realpathSync(root);verifyManifest(canonical);if(process.versions.node!==NODE)throw new Error(`Node ${NODE} is required`);gitVersion();
+  const canonical=fs.realpathSync(root);verifyManifest(canonical);if(process.versions.node!==NODE)throw new Error(`Node ${NODE} is required`);
   const bin=path.join(canonical,'native/atm-server');
+  if(['backup','restore'].includes(options.command)){
+    if(options.includeCredentials)console.error('Backup includes owner-private, unencrypted credentials. Do not upload or share it.');
+    return runForeground(bin,['--data-dir',data,options.command,path.resolve(options.archive),...(options.includeCredentials?['--include-credentials']:[])]);
+  }
+  gitVersion();
   if(options.command==='skill')return runForeground(bin,['--data-dir',data,...options.skillArgs]);
   return runForeground(bin,['--data-dir',data,'--web-dir',path.join(canonical,'web'),'--port',String(options.port),'--pi-runtime',canonical,'--pi-node',fs.realpathSync(process.execPath)]);
 }

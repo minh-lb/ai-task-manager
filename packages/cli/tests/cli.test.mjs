@@ -30,6 +30,9 @@ test('manifest rejects a symlink even when its bytes match',t=>{
 test('CLI accepts only supported commands and explicit scope flags',()=>{
   assert.deepEqual(parseArgs(['start','--data-dir','/tmp/local','--port','0']),{command:'start',dataDir:'/tmp/local',port:0,json:false,skillArgs:[]});
   assert.deepEqual(parseArgs(['skill','import','/tmp/tool.md','--trust']).skillArgs,['skill','import','/tmp/tool.md','--trust']);
+  assert.equal(parseArgs(['backup','/tmp/archive','--include-credentials']).includeCredentials,true);
+  assert.equal(parseArgs(['restore','/tmp/archive','--data-dir','/tmp/fresh']).archive,'/tmp/archive');
+  assert.throws(()=>parseArgs(['restore','/tmp/archive']));assert.throws(()=>parseArgs(['restore','/tmp/archive','--include-credentials','--data-dir','/tmp/fresh']));
   assert.throws(()=>parseArgs(['skill','import','/tmp/tool.md']));assert.throws(()=>parseArgs(['start','--host','0.0.0.0']));assert.throws(()=>parseArgs(['status','--port','20']));assert.throws(()=>parseArgs(['start','--port','-1']));
 });
 test('actual Unix socket receives exact private token; unsafe mode fails before connection',{skip:process.env.ATM_TEST_CONTROL_SOCKET!=='1'},async t=>{

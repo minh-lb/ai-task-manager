@@ -40,3 +40,20 @@ node scripts/smoke-package.mjs artifacts/packages/*.tgz
 ```
 
 Native CI installs the package into a fresh isolated npm prefix with an empty cache and offline mode. It verifies checksum/doctor, starts the actual native backend, checks static CSP and authenticated bootstrap, verifies singleton ownership, writes a synthetic SQLite project, stops through the private control socket, restarts and rereads that project. Real Unix socket tests are explicitly enabled on the hosted native matrix; local code sandboxes may deny Unix bind and do not count as native control proof. No developer repository or actual provider credential is touched.
+
+## Offline backup and fresh restore
+
+Stop the manager and resolve uncertain executions/jobs before creating an archive:
+
+```sh
+atm stop
+atm backup ~/Backups/atm-2027-01-01
+atm restore ~/Backups/atm-2027-01-01 --data-dir ~/restored-atm
+atm start --data-dir ~/restored-atm
+```
+
+The backup is a newly created owner-private directory bundle, not an upload or an overwrite. It contains a consistent SQLite `VACUUM INTO` snapshot, manifest with SHA-256 and byte sizes, existing immutable evidence/artifact/check output/log data, and retained managed workspace bytes (including Git metadata) as historical content. A source singleton lock, current known migration ledger/checksum/schema, FK/integrity checks and absence of active or uncertain executions/jobs/container/locks are mandatory. Unsupported links, unsafe ownership, device crossings, unbounded data, missing referenced evidence and pending filesystem cleanup fail closed. No provider or user source repository is contacted. Archive staging finalizes with a no-replace atomic rename only after validation.
+
+By default credential files are **excluded**; restored provider credentials become unconfigured and need explicit reentry. Use `atm backup DEST --include-credentials` only when intentionally storing an unencrypted, owner-private credential backup, and never upload/share that bundle. Restore verifies every manifest entry against the bytes, validates migration checksums, applies supported missing migrations to the staged copy only, reruns schema/integrity and evidence checks, then commits a **fresh** data directory. It never overwrites an existing target or edits the original source.
+
+Restored queues are disabled until an explicit Run (revalidation still applies). Historical worktree identities/absolute paths are **not** rebound to new filesystem inodes; copied worktrees are inert exports under `restored-workspaces/current` (earlier inert exports under `previous`), and their old execution rows are marked cleanup-needed while original identities/history remain intact. They are not mounted, executed, or removed through active-run workspace tools. New work uses a fresh approved execution. `restore-info.json` records disabled queue entries, credentials and inert-copy status. The archive does not include transient Pi sessions/read snapshots/dispatch probes/lock files/bootstrap or control state. The package smoke verifies a stopped offline backup, rejects an active manager backup, restores to a new root and rereads a real synthetic project.

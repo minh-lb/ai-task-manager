@@ -36,6 +36,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut dev_fake_goals = false;
     let mut pi_runtime = None;
     let mut pi_node = None;
+    let mut offline_command = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--data-dir" => data = Some(PathBuf::from(args.next().ok_or("missing data dir")?)),
@@ -48,6 +49,27 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 pi_node = Some(PathBuf::from(args.next().ok_or("missing Pi Node path")?))
             }
             "--port" => port = args.next().ok_or("missing port")?.parse()?,
+            "backup" => {
+                let target = PathBuf::from(args.next().ok_or("missing backup destination")?);
+                let include = match args.next().as_deref() {
+                    None => false,
+                    Some("--include-credentials") if args.next().is_none() => true,
+                    _ => return Err(
+                        "usage: atm-server [--data-dir DIR] backup DEST [--include-credentials]"
+                            .into(),
+                    ),
+                };
+                offline_command = Some((false, target, include));
+                break;
+            }
+            "restore" => {
+                let archive = PathBuf::from(args.next().ok_or("missing backup archive")?);
+                if args.next().is_some() {
+                    return Err("usage: atm-server --data-dir FRESH_DIR restore ARCHIVE".into());
+                }
+                offline_command = Some((true, archive, false));
+                break;
+            }
             "skill" => {
                 let action = args.next().ok_or("missing skill action")?;
                 match action.as_str() {
@@ -76,6 +98,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 );
             }
         }
+    }
+    if let Some((restore, archive, include)) = offline_command {
+        if web.is_some()
+            || port != 0
+            || pi_runtime.is_some()
+            || pi_node.is_some()
+            || dev_fake_goals
+            || skill_command.is_some()
+        {
+            return Err("Offline backup/restore does not accept runtime/server flags".into());
+        }
+        if restore {
+            let target = data.ok_or("Restore requires an explicit fresh --data-dir")?;
+            let result = atm_infrastructure::backup::restore_data(&archive, &target).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        } else {
+            let source = match data {
+                Some(p) => p,
+                None => default_data_dir()?,
+            };
+            let result =
+                atm_infrastructure::backup::backup_data(&source, &archive, include).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        return Ok(());
     }
     let data = DataDirectory::open(&match data {
         Some(p) => p,
