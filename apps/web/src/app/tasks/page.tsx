@@ -1,9 +1,9 @@
 "use client";
-import { Suspense, useCallback, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { getOperation } from "../../lib/operations";
-import { canApprove,humanStatus,taskQuery,taskStatuses,isJobActive,selectedVersion,type S,type Task,type GoalVersion } from "./model";
+import { canApprove,humanStatus,taskQuery,taskStatuses,isJobActive,selectedVersion,isFormStale,type S,type Task,type GoalVersion } from "./model";
 import { pathId,useCatalog,useMutation,useSnapshot } from "./hooks";
 import { useEventRefresh } from "./events";
 import { TaskEditor,GoalEditor } from "./editors";
@@ -59,6 +59,7 @@ function Acceptance({task,refresh}:{task:Task;refresh:()=>void}){
 function TaskDetail({id,catalog,onClose,onRefresh,initialJob,liveRevision}:{id:string;catalog:Catalog;onClose:()=>void;onRefresh:()=>void;initialJob?:string;liveRevision:number}){
   const tx=useText();
   const [jobId,setJobId]=useState(initialJob??""),[feedback,setFeedback]=useState(""),[form,setForm]=useState<"edit"|"scope"|"revision"|null>(null);
+  const [formBase,setFormBase]=useState<{task:Task;goal:GoalVersion|null}|null>(null);
   const [goalVersion,setGoalVersion]=useState<number|null>(null),[historyCursor,setHistoryCursor]=useState<number|null>(null);
   const load=useCallback(async(signal:AbortSignal)=>{
     const [task,history]=await Promise.all([
@@ -75,12 +76,21 @@ function TaskDetail({id,catalog,onClose,onRefresh,initialJob,liveRevision}:{id:s
   const refresh=()=>{state.refresh();job.refresh();onRefresh();};
   const op=useMutation(refresh);
   const closeRef=useRef<HTMLButtonElement>(null);
+  const loadedTaskId=state.data?.task.id;
+  useEffect(()=>{if(loadedTaskId)closeRef.current?.focus();},[loadedTaskId]);
   if(!state.data)return <section className={styles.panel}><div className={styles.header}><h2>{tx("Task details")}</h2><button onClick={onClose}>{tx("Close details")}</button></div><LoadingError error={state.error} refresh={state.refresh}/>{!state.error&&<p>{tx("Loading task…")}</p>}</section>;
   const {task,history,goal}=state.data;
   const route="/tasks/"+pathId(task.id);
   const can=(command:string)=>task.allowedCommands.includes(command)&&!op.busy&&!state.error;
   const generate=()=>void op.run<S["GoalJob"]>(route+"/goal/generate",{revision:task.revision},res=>{setJobId(res.id);setGoalVersion(null);});
-  const selectCurrent=()=>{setGoalVersion(null);setForm(null);};
+  const closeForm=()=>{setForm(null);setFormBase(null);};
+  const selectCurrent=()=>{setGoalVersion(null);closeForm();};
+  const openForm=(kind:"edit"|"scope"|"revision")=>{
+    if(form===kind){closeForm();return;}
+    setFormBase({task,goal});setForm(kind);
+  };
+  const staleForm=!!formBase&&isFormStale(task,formBase.task,formBase.goal?.id,form==="scope");
+  const formDisabled=op.busy||staleForm||!!state.error;
   return <section className={styles.panel} aria-label={tx("Task details")}><div className={styles.header}><h2>{tx("Task details")}</h2><button ref={closeRef} onClick={onClose}>{tx("Close details")}</button></div>
     <LoadingError error={state.error} refresh={state.refresh}/>
     <div className={styles.detail}><h2>{task.title}</h2><p><TaskBadge task={task}/></p><p>{task.instructions}</p>
@@ -92,20 +102,21 @@ function TaskDetail({id,catalog,onClose,onRefresh,initialJob,liveRevision}:{id:s
       <div className={styles.actions}>
         {task.status==="DRAFT"&&<button className={styles.primary} disabled={op.busy||!!state.error} onClick={generate}>{tx("Generate Goal")}</button>}
         {(["run","stop","retry"] as const).filter(cmd=>task.allowedCommands.includes(cmd)).map(cmd=><button key={cmd} disabled={!can(cmd)} onClick={()=>void op.run<Task>(route+"/"+cmd,{revision:task.revision})}>{tx(humanStatus(cmd)+" task")}</button>)}
-        {task.allowedCommands.includes("scope-revision")&&<button disabled={!can("scope-revision")} onClick={()=>setForm(form==="scope"?null:"scope")}>{tx("Request scope revision")}</button>}
+        {task.allowedCommands.includes("scope-revision")&&<button disabled={!can("scope-revision")} onClick={()=>openForm("scope")}>{tx("Request scope revision")}</button>}
       </div>
-      {form==="scope"&&<TaskEditor key={task.id+":"+task.revision} initial={task} catalog={catalog} projectId={task.projectId} busy={op.busy} onCancel={()=>setForm(null)} onSave={body=>void op.run<Task>(route+"/scope-revision",body,()=>{setForm(null);setGoalVersion(null);})}/>}
+      {staleForm&&<p role="alert" className={styles.alert}>{tx("Task changed while editing. This form is stale; close and reopen it before submitting.")} <button onClick={closeForm}>{tx("Close form")}</button></p>}
+      {form==="scope"&&formBase&&<TaskEditor key={formBase.task.id} initial={formBase.task} catalog={catalog} projectId={formBase.task.projectId} busy={formDisabled} onCancel={closeForm} onSave={body=>{if(!formDisabled)void op.run<Task>(route+"/scope-revision",body,selectCurrent);}}/>}
       {goal&&<div className={styles.panel}><h3>{tx("Goal")} v{goal.version} · {tx(goal.approved?"Approved":"Not approved")}</h3>
         {!goal.current&&<button onClick={selectCurrent}>{tx("View current Goal")}</button>}
         <GoalFields goal={goal}/>
         {goal.source==="development_fixture"&&<p role="alert">{tx("Development fixture is not eligible for approval.")}</p>}
         {goal.envelope.goal.questions.length>0&&<p role="alert">{tx("Resolve open questions before approval.")}</p>}
-        {goal.current&&task.allowedCommands.includes("revise")&&<div className={styles.actions}><button disabled={!can("revise")} onClick={()=>setForm(form==="edit"?null:"edit")}>{tx("Edit Goal")}</button><button disabled={!can("revise")} onClick={()=>setForm(form==="revision"?null:"revision")}>{tx("Request AI revision")}</button></div>}
+        {goal.current&&task.allowedCommands.includes("revise")&&<div className={styles.actions}><button disabled={!can("revise")} onClick={()=>openForm("edit")}>{tx("Edit Goal")}</button><button disabled={!can("revise")} onClick={()=>openForm("revision")}>{tx("Request AI revision")}</button></div>}
         {goal.current&&canApprove(task,goal)&&<button className={styles.primary} disabled={op.busy||!!state.error||form!==null} onClick={()=>void op.run<Task>(route+"/goals/approve",{revision:task.revision,version:goal.version,hash:goal.hash},selectCurrent)}>{tx("Approve Goal & queue")}</button>}
-        {form==="edit"&&goal.current&&task.allowedCommands.includes("revise")&&<GoalEditor key={goal.id} version={goal} busy={op.busy} onSave={edited=>void op.run<Task>(route+"/goals/revise",{revision:task.revision,baseVersion:goal.version,goal:edited},selectCurrent)} onCancel={()=>setForm(null)}/>}
-        {form==="revision"&&goal.current&&task.allowedCommands.includes("revise")&&<form className={styles.form} onSubmit={e=>{e.preventDefault();void op.run<S["GoalJob"]>(route+"/goals/revise",{revision:task.revision,baseVersion:goal.version,feedback:feedback.trim()},result=>{setJobId(result.id);setFeedback("");selectCurrent();});}}><label>{tx("Revision instructions")}<textarea value={feedback} required onChange={e=>setFeedback(e.target.value)}/></label><button disabled={!can("revise")||!feedback.trim()}>{tx("Generate revision")}</button></form>}
+        {form==="edit"&&formBase?.goal&&<GoalEditor key={formBase.goal.id} version={formBase.goal} busy={formDisabled||!task.allowedCommands.includes("revise")} onSave={edited=>{if(!formDisabled&&task.allowedCommands.includes("revise"))void op.run<Task>(route+"/goals/revise",{revision:formBase.task.revision,baseVersion:formBase.goal!.version,goal:edited},selectCurrent);}} onCancel={closeForm}/>}
+        {form==="revision"&&formBase?.goal&&<form className={styles.form} onSubmit={e=>{e.preventDefault();if(formDisabled||!task.allowedCommands.includes("revise"))return;void op.run<S["GoalJob"]>(route+"/goals/revise",{revision:formBase.task.revision,baseVersion:formBase.goal!.version,feedback:feedback.trim()},result=>{setJobId(result.id);setFeedback("");selectCurrent();});}}><label>{tx("Revision instructions")}<textarea value={feedback} required onChange={e=>setFeedback(e.target.value)}/></label><button disabled={formDisabled||!can("revise")||!feedback.trim()}>{tx("Generate revision")}</button></form>}
       </div>}
-      {history.items.length>0&&<details><summary>{tx("Goal version history")}</summary><ul>{history.items.map(g=><li key={g.id}><button onClick={()=>{setGoalVersion(g.version);setForm(null);}}>View v{g.version} {g.current?"(current)":""} {g.approved?"(approved)":""}</button></li>)}</ul>
+      {history.items.length>0&&<details><summary>{tx("Goal version history")}</summary><ul>{history.items.map(g=><li key={g.id}><button onClick={()=>{setGoalVersion(g.version);closeForm();}}>View v{g.version} {g.current?"(current)":""} {g.approved?"(approved)":""}</button></li>)}</ul>
         <div className={styles.actions}><button disabled={historyCursor===null} onClick={()=>setHistoryCursor(null)}>{tx("Newest versions")}</button><button disabled={!history.nextCursor} onClick={()=>setHistoryCursor(history.nextCursor??null)}>{tx("Older versions")}</button></div></details>}
       {task.status==="AWAITING_ACCEPTANCE"&&<Acceptance key={task.id} task={task} refresh={refresh}/>}
       <ExecutionHistory task={task} onRefresh={refresh}/>
@@ -119,11 +130,15 @@ function TasksPage(){
   const [liveRevision,setLiveRevision]=useState(0);
   const [creating,setCreating]=useState(search.get("new")==="1"),[selected,setSelected]=useState(""),[initialJob,setInitialJob]=useState<{taskId:string;id:string}|null>(null);
   const catalog=useCatalog();
+  const opener=useRef<HTMLButtonElement|null>(null);
+  const createSection=useRef<HTMLElement|null>(null);
+  const catalogLoaded=!!catalog.data;
+  useEffect(()=>{if(creating&&catalogLoaded)createSection.current?.querySelector("input")?.focus();},[creating,catalogLoaded]);
   const request=taskQuery(query,project,status,cursor);
   const load=useCallback(async(signal:AbortSignal)=>({request,page:await getOperation<S["CatalogPage_Task"]>(request,signal)}),[request]);
   const list=useSnapshot(load,2500);
   const refresh=()=>{list.refresh();catalog.refresh();};
-  const realtime=useEventRefresh(list.data?.page.eventCursor,()=>{refresh();setLiveRevision(n=>n+1);});
+  const realtime=useEventRefresh(list.data?.page.eventCursor,()=>{refresh();setLiveRevision(n=>n+1);},list.data);
   const create=useMutation(refresh);
   const generate=useMutation(refresh);
   const handleCreate=(body:S["TaskCreate"]|S["ScopeRevision"])=>void create.run<Task>("/tasks",body,task=>{
@@ -136,17 +151,17 @@ function TasksPage(){
     <LoadingError error={catalog.error} refresh={catalog.refresh}/>
     {create.error&&<p role="alert" className={styles.alert}>{create.error}</p>}
     {generate.error&&<p role="alert" className={styles.alert}>Task persisted but Goal generation failed: {generate.error}. Open the task to regenerate.</p>}
-    {creating&&<section className={styles.panel}><h2>{tx("Create task")}</h2>{catalog.data?<TaskEditor key={project} catalog={catalog.data} projectId={project} busy={create.busy||generate.busy} onCancel={()=>setCreating(false)} onSave={handleCreate}/>:<p>{tx("Loading configuration…")}</p>}</section>}
+    {creating&&<section ref={createSection} className={styles.panel}><h2>{tx("Create task")}</h2>{catalog.data?<TaskEditor key={project} catalog={catalog.data} projectId={project} busy={create.busy||generate.busy} onCancel={()=>setCreating(false)} onSave={handleCreate}/>:<p>{tx("Loading configuration…")}</p>}</section>}
     <section className={styles.panel}><div className={styles.toolbar}>
       <input aria-label={tx("Search tasks")} type="search" placeholder={tx("Search tasks")} value={query} onChange={e=>{setQuery(e.target.value);setCursor(null);}}/>
       <label>{tx("Project")} <select value={project} onChange={e=>{setProject(e.target.value);setCursor(null);}}><option value="">{tx("All projects")}</option>{catalog.data?.projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
       <label>{tx("Status")} <select value={status} onChange={e=>{setStatus(e.target.value);setCursor(null);}}><option value="">{tx("All statuses")}</option>{taskStatuses.map(s=><option key={s} value={s}>{tx(humanStatus(s))}</option>)}</select></label>
       <button onClick={refresh}>{tx("Refresh")}</button>
     </div><LoadingError error={list.error} refresh={list.refresh}/>
-    {items===null?<p role="status">{tx("Loading tasks…")}</p>:items.length===0?<p>{tx("No matching tasks.")} <Link href="/projects/">{tx("Manage projects")}</Link> {tx("or create a task.")}</p>:<div className={styles.tablewrap}><table className={styles.table}><thead><tr><th>{tx("Task")}</th><th>{tx("Execution")}</th><th>{tx("Status")}</th><th>{tx("Goal")}</th><th>{tx("Progress")}</th></tr></thead><tbody>{items.map(t=><tr key={t.id}><td><button className={styles.link} onClick={()=>setSelected(t.id)}>{t.title}</button><div className={styles.muted}>{catalog.data?.projects.find(p=>p.id===t.projectId)?.name??t.projectId}</div></td><td>{tx(humanStatus(t.execution.mode))}</td><td><TaskBadge task={t}/></td><td>{t.currentGoal?"v"+t.currentGoal.version:"—"}</td><td>{t.progressPercent}%</td></tr>)}</tbody></table></div>}
+    {items===null?<p role="status">{tx("Loading tasks…")}</p>:items.length===0?<p>{tx("No matching tasks.")} <Link href="/projects/">{tx("Manage projects")}</Link> {tx("or create a task.")}</p>:<div className={styles.tablewrap}><table className={styles.table}><thead><tr><th>{tx("Task")}</th><th>{tx("Execution")}</th><th>{tx("Status")}</th><th>{tx("Goal")}</th><th>{tx("Progress")}</th></tr></thead><tbody>{items.map(t=><tr key={t.id}><td><button className={styles.link} onClick={e=>{opener.current=e.currentTarget;setSelected(t.id);}}>{t.title}</button><div className={styles.muted}>{catalog.data?.projects.find(p=>p.id===t.projectId)?.name??t.projectId}</div></td><td>{tx(humanStatus(t.execution.mode))}</td><td><TaskBadge task={t}/></td><td>{t.currentGoal?"v"+t.currentGoal.version:"—"}</td><td>{t.progressPercent}%</td></tr>)}</tbody></table></div>}
     <div className={styles.actions}><button disabled={cursor===null} onClick={()=>setCursor(null)}>{tx("First page")}</button><button disabled={!list.data?.page.nextCursor||list.data.request!==request} onClick={()=>setCursor(list.data?.page.nextCursor??null)}>{tx("Next page")}</button><span className={styles.muted}>{tx(realtime==="live"?"Live connection":"Refreshing snapshots")}</span></div>
     </section>
-    {selected&&catalog.data&&<TaskDetail key={selected+":"+(initialJob?.taskId===selected?initialJob.id:"")} id={selected} catalog={catalog.data} onRefresh={refresh} onClose={()=>setSelected("")} initialJob={initialJob?.taskId===selected?initialJob.id:undefined} liveRevision={liveRevision}/>}
+    {selected&&catalog.data&&<TaskDetail key={selected+":"+(initialJob?.taskId===selected?initialJob.id:"")} id={selected} catalog={catalog.data} onRefresh={refresh} onClose={()=>{setSelected("");requestAnimationFrame(()=>opener.current?.focus());}} initialJob={initialJob?.taskId===selected?initialJob.id:undefined} liveRevision={liveRevision}/>}
   </div>;
 }
 export default function Page(){const tx=useText();return <Suspense fallback={<p>{tx("Loading tasks…")}</p>}><TasksPage/></Suspense>;}

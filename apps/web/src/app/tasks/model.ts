@@ -34,14 +34,11 @@ export function mergeMessages(previous: Message[], incoming: Message[]) {
 export function pendingChatJob(messages: Message[]) {
   return [...messages].reverse().find(m=>m.role==="assistant"&&m.status==="pending"&&m.jobId)?.jobId??undefined;
 }
-export function executionRef(events: S["EventResponse"][], taskId: string) {
-  const event=events.filter(e=>e.taskId===taskId&&e.executionId&&e.entityId===e.executionId&&e.type.startsWith("execution.")&&typeof e.revision==="number"&&e.revision>0).sort((a,b)=>b.seq-a.seq)[0];
-  return event?{id:event.executionId!,revision:event.revision!,type:event.type}:undefined;
-}
 
 export type EventFrame = {type:"subscribed";highWater:number}|{type:"event";event:S["EventResponse"]}|{type:"ready"|"heartbeat";cursor:number}|{type:"resync_required"};
 const sequence=(v:unknown):v is number=>typeof v==="number"&&Number.isSafeInteger(v)&&v>=0;
 export function parseEventFrame(raw:string):EventFrame|null{
+  if(raw.length>1024*1024)return null;
   try{
     const v=JSON.parse(raw);
     if(v?.type==="subscribed"&&sequence(v.highWater))return v;
@@ -54,4 +51,7 @@ export function parseEventFrame(raw:string):EventFrame|null{
 export function eventDisposition(last:number,next:number):"duplicate"|"accept"|"gap"{
   if(next<=last)return "duplicate";
   return next===last+1?"accept":"gap";
+}
+export function isFormStale(task:Pick<Task,"revision"|"currentGoal">,base:Pick<Task,"revision">,goalId?:string,scope=false){
+  return base.revision!==task.revision||(!scope&&goalId!==task.currentGoal?.id);
 }

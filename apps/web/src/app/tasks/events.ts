@@ -4,17 +4,22 @@ import { getOperation } from "../../lib/operations";
 import { eventDisposition,parseEventFrame,type S } from "./model";
 
 /** Events invalidate authoritative GET snapshots only. They never set status. */
-export function useEventRefresh(cursor:number|null|undefined,invalidate:()=>void){
+export function useEventRefresh(cursor:number|null|undefined,invalidate:()=>void,snapshotToken?:unknown){
   const latest=useRef(cursor??0);
+  const resetFromSnapshot=useRef(false);
   const callback=useRef(invalidate);
   const [mode,setMode]=useState<"connecting"|"live"|"polling">("connecting");
   useEffect(()=>{callback.current=invalidate;},[invalidate]);
-  useEffect(()=>{if(cursor!=null)latest.current=Math.max(latest.current,cursor);},[cursor]);
+  useEffect(()=>{
+    if(cursor==null)return;
+    latest.current=resetFromSnapshot.current?cursor:Math.max(latest.current,cursor);
+    resetFromSnapshot.current=false;
+  },[cursor,snapshotToken]);
   const enabled=cursor!=null;
   useEffect(()=>{
     if(!enabled)return;
     let disposed=false,socket:WebSocket|null=null,attempt=0;
-    let reconnectTimer:ReturnType<typeof setTimeout>|undefined,refreshTimer:ReturnType<typeof setTimeout>|undefined;
+    let reconnectTimer:ReturnType<typeof setTimeout>|undefined,refreshTimer:ReturnType<typeof setTimeout>|undefined,watchdog:ReturnType<typeof setTimeout>|undefined;
     const controller=new AbortController();
     function refresh(){
       if(disposed||refreshTimer)return;
@@ -29,13 +34,13 @@ export function useEventRefresh(cursor:number|null|undefined,invalidate:()=>void
           if(disposed)return;
           for(const event of data.items){
             // Missing history or cursor changes require a fresh snapshot.
-            if(eventDisposition(after,event.seq)==="gap"){refresh();return;}
+            if(eventDisposition(after,event.seq)==="gap"){resetFromSnapshot.current=true;refresh();return;}
             after=Math.max(after,event.seq);
           }
           latest.current=Math.max(latest.current,after);
           if(after>=data.latestCursor||data.nextCursor<=after&&data.items.length===0)break;
         }
-      }catch{/* expired/missing cursor: GET snapshots restore current state */}
+      }catch{resetFromSnapshot.current=true;/* expired/missing cursor: GET snapshots restore current state */}
       refresh();
     }
     function reconnect(){
@@ -47,16 +52,22 @@ export function useEventRefresh(cursor:number|null|undefined,invalidate:()=>void
       if(disposed)return;
       setMode("polling");void replay();reconnect();
     }
+    function armTimeout(active:WebSocket,delay:number){
+      clearTimeout(watchdog);
+      watchdog=setTimeout(()=>{if(!disposed&&socket===active)active.close();},delay);
+    }
     function connect(){
       if(disposed)return;
       try{
         const scheme=location.protocol==="https:"?"wss:":"ws:";
         const active=new WebSocket(scheme+"//"+location.host+"/api/v1/events/ws");socket=active;
-        active.onopen=()=>{if(!disposed)active.send(JSON.stringify({type:"subscribe",after:latest.current}));};
+        armTimeout(active,10000);
+        active.onopen=()=>{if(!disposed){armTimeout(active,10000);active.send(JSON.stringify({type:"subscribe",after:latest.current}));}};
         active.onmessage=message=>{
           if(disposed||socket!==active)return;
           const frame=typeof message.data==="string"?parseEventFrame(message.data):null;
-          if(!frame||frame.type==="resync_required"){refresh();active.close();return;}
+          if(!frame||frame.type==="resync_required"){resetFromSnapshot.current=true;refresh();active.close();return;}
+          armTimeout(active,45000);
           if(frame.type==="event"){
             const disposition=eventDisposition(latest.current,frame.event.seq);
             if(disposition==="duplicate")return;
@@ -68,11 +79,11 @@ export function useEventRefresh(cursor:number|null|undefined,invalidate:()=>void
           }else if(frame.type==="heartbeat"&&frame.cursor>latest.current){active.close();}
         };
         active.onerror=()=>active.close();
-        active.onclose=()=>{if(socket===active){socket=null;fallback();}};
+        active.onclose=()=>{if(socket===active){clearTimeout(watchdog);socket=null;fallback();}};
       }catch{fallback();}
     }
     connect();
-    return()=>{disposed=true;controller.abort();clearTimeout(reconnectTimer);clearTimeout(refreshTimer);socket?.close();};
+    return()=>{disposed=true;controller.abort();clearTimeout(reconnectTimer);clearTimeout(refreshTimer);clearTimeout(watchdog);socket?.close();};
   },[enabled]);
   return mode;
 }

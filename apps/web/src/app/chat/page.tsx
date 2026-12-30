@@ -46,7 +46,7 @@ function ChatRoom({session,catalog,refreshSessions}:{session:ChatSession;catalog
   const waiting=!!activePersisted||!!jobId&&(!currentJob||isJobActive(currentJob.status));
   const sync=()=>{messages.refresh();job.refresh();refreshSessions();};
   const send=useMutation(sync),cancel=useMutation(sync);
-  const realtime=useEventRefresh(messages.data?.eventCursor,sync);
+  const realtime=useEventRefresh(messages.data?.eventCursor,sync,messages.data);
   const older=async()=>{
     const cursor=before??messages.data?.nextBefore;
     if(cursor==null||olderLoading)return;
