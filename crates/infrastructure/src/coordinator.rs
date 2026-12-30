@@ -401,8 +401,21 @@ impl Database {
                         .await
                 }
                 StepKind::VerifyGoal => {
+                    let reason = match self
+                        .run_candidate_checks(
+                            &c.id,
+                            &c.claim_token,
+                            &started.id,
+                            started.step.timeout_seconds as u64,
+                        )
+                        .await
+                    {
+                        Ok(true) => "FINAL_ACCEPTANCE_REQUIRED",
+                        Ok(false) => "FINAL_CHECK_FAILED",
+                        Err(_) => "CANDIDATE_EVIDENCE_UNAVAILABLE",
+                    };
                     return self
-                        .settle_claim(c, ExecutionOutcome::Blocked, "VERIFIER_REQUIRED")
+                        .settle_claim(c, ExecutionOutcome::Blocked, reason)
                         .await;
                 }
             };

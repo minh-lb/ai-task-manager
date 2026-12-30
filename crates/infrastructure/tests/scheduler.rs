@@ -1192,6 +1192,14 @@ async fn approved_check_claim_fixture(
     script: &str,
     timeout: i64,
 ) -> (atm_infrastructure::scheduler::Claim, String, String) {
+    approved_check_claim_with_criterion(f, script, timeout, None).await
+}
+async fn approved_check_claim_with_criterion(
+    f: &Fixture,
+    script: &str,
+    timeout: i64,
+    final_only: Option<&str>,
+) -> (atm_infrastructure::scheduler::Claim, String, String) {
     use atm_application::{
         catalog::{CheckInput, PatchRepository},
         definitions::{OnFail, RetryPolicy, StepKind, WorkflowSpec, WorkflowStep},
@@ -1225,7 +1233,9 @@ async fn approved_check_claim_fixture(
                     },
                     CheckInput {
                         id: None,
-                        argv: vec!["true".into()],
+                        argv: final_only
+                            .map(|script| vec!["sh".into(), "-c".into(), script.into()])
+                            .unwrap_or_else(|| vec!["true".into()]),
                         cwd_relative: "src".into(),
                         timeout_seconds: 10,
                         expected_exit_code: 0,
@@ -1308,6 +1318,17 @@ async fn approved_check_claim_fixture(
     }
     let mut goal = f.db.get_goal_version(&t.id, 1).await.unwrap().envelope.goal;
     goal.constraints = vec![];
+    if final_only.is_some() {
+        goal.acceptance_criteria
+            .push(atm_application::goals::Criterion {
+                id: "final-check".into(),
+                description: "Verify final candidate".into(),
+                expected: "Exit zero".into(),
+                method: atm_application::goals::CriterionMethod::Command,
+                required: true,
+                check_ids: vec![check.clone(), other.clone()],
+            });
+    }
     for scope in &mut goal.scope {
         scope.allowed_prefixes = vec!["src".into()]
     }
@@ -3098,12 +3119,22 @@ async fn coordinator_check_only_real_runner_never_completes_without_verifier() {
     use atm_application::tasks::{TaskCommand, TaskStatus};
     use atm_infrastructure::coordinator::ExecutionOutcome;
     let f = Fixture::new().await;
-    let (c, _, _) = approved_check_claim_fixture(&f, "test -f ok", 60).await;
+    let (c, _, _) = approved_check_claim_with_criterion(&f, "test -f ok", 60, Some("true")).await;
     let task_id = c.task_id.clone();
     let result = f.db.execute_claim(c).await.unwrap();
     if std::env::var("ATM_TEST_DOCKER").as_deref() == Ok("1") {
         assert_eq!(result, ExecutionOutcome::Blocked);
-        assert_eq!(count(&f.db,"SELECT count(*) FROM sandbox_jobs WHERE status='FINISHED' AND exit_code=0 AND stopped_confirmed=1").await,1);
+        assert_eq!(count(&f.db,"SELECT count(*) FROM sandbox_jobs WHERE status='FINISHED' AND exit_code=0 AND stopped_confirmed=1").await,3);
+        assert_eq!(count(&f.db, "SELECT count(*) FROM evidence WHERE type='command' AND result='pass' AND source='trusted_verifier'").await,2);
+        assert_eq!(
+            count(
+                &f.db,
+                "SELECT count(*) FROM criterion_evidence WHERE criterion_id='final-check'"
+            )
+            .await,
+            2
+        );
+        assert_eq!(count(&f.db, "SELECT count(*) FROM executions WHERE candidate_digest IS NOT NULL AND workspace_digest IS NOT NULL").await,1);
         assert_eq!(
             count(
                 &f.db,
@@ -3489,4 +3520,84 @@ async fn verifier_manifest_compares_all_repos_to_pinned_raw_base() {
             .iter()
             .any(|v| v.kind == "deleted")
     );
+}
+
+#[tokio::test]
+async fn final_verifier_required_criterion_failure_is_not_completion() {
+    use atm_infrastructure::coordinator::ExecutionOutcome;
+    let f = Fixture::new().await;
+    let (c, _, _) = approved_check_claim_with_criterion(&f, "true", 60, Some("exit 7")).await;
+    let outcome = f.db.execute_claim(c).await.unwrap();
+    if std::env::var("ATM_TEST_DOCKER").as_deref() == Ok("1") {
+        assert_eq!(outcome, ExecutionOutcome::Blocked);
+        assert_eq!(count(&f.db,"SELECT count(*) FROM evidence WHERE type='command' AND result='fail' AND source='trusted_verifier'").await,1);
+        assert_eq!(count(&f.db,"SELECT count(*) FROM sandbox_jobs WHERE status='FINISHED' AND exit_code=7 AND stopped_confirmed=1").await,1);
+        assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+    } else {
+        assert!(matches!(
+            outcome,
+            ExecutionOutcome::Blocked | ExecutionOutcome::Failed
+        ));
+    }
+    assert_eq!(count(&f.db,"SELECT count(*) FROM executions WHERE candidate_digest IS NOT NULL OR status='COMPLETED'").await,0);
+}
+
+#[tokio::test]
+async fn final_verifier_scope_can_snapshot_only_required_check_ids() {
+    use atm_infrastructure::workflow::StepAdvance;
+    let f = Fixture::new().await;
+    let (c, first, required, optional) = check_fixture(&f, "true", 60).await;
+    sqlx::query("UPDATE step_runs SET status='PASSED' WHERE id=?")
+        .bind(&first)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    let verify = atm_domain::Id::new().to_string();
+    sqlx::query("INSERT INTO step_runs(id,execution_id,step_id,attempt,kind,status) VALUES(?,?,'verify',1,'verify_goal','PENDING')")
+        .bind(&verify).bind(&c.id).execute(f.db.pool()).await.unwrap();
+    let StepAdvance::Started(gate) = f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap()
+    else {
+        panic!("verify")
+    };
+    assert_eq!(gate.id, verify);
+    let manifest =
+        f.db.record_candidate_manifest(&c.id, &c.claim_token, &verify)
+            .await
+            .unwrap();
+    assert!(
+        f.db.prepare_approved_check(&c.id, &c.claim_token, &verify, &optional)
+            .await
+            .is_err()
+    );
+    assert!(
+        f.db.prepare_approved_check(&c.id, "wrong", &verify, &required)
+            .await
+            .is_err()
+    );
+    let prepared =
+        f.db.prepare_approved_check(&c.id, &c.claim_token, &verify, &required)
+            .await
+            .unwrap();
+    assert!(
+        f.db.collect_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .is_err()
+    );
+    assert!(
+        f.db.request_cancel_sandbox_job(&c.id, &c.claim_token, &prepared.id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        f.db.collect_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .unwrap()
+            .workspace_digest,
+        manifest.workspace_digest
+    );
+    assert_eq!(
+        count(&f.db, "SELECT count(*) FROM evidence WHERE type='command'").await,
+        0
+    );
+    assert_eq!(count(&f.db,"SELECT count(*) FROM executions WHERE candidate_digest IS NOT NULL OR status='COMPLETED'").await,0);
 }

@@ -47,6 +47,30 @@ pub struct RecordedManifest {
     pub artifact_id: String,
     pub evidence_id: String,
 }
+impl CandidateManifest {
+    // Exact projection that the scoped check snapshot is allowed to contain.
+    pub(crate) fn check_snapshot_digest(
+        &self,
+        envelope: &atm_application::goals::GoalEnvelope,
+    ) -> Result<String> {
+        let mut entries = Vec::new();
+        for repo in &self.repositories {
+            let scope = envelope
+                .goal
+                .scope
+                .iter()
+                .find(|s| s.repository_id == repo.repository_id)
+                .ok_or(BrokerError::ScopeDenied)?;
+            entries.extend(repo.entries.iter().filter(|e| {
+                scope
+                    .allowed_prefixes
+                    .iter()
+                    .any(|p| prefix_contains(p, &e.path) || prefix_contains(&e.path, p))
+            }));
+        }
+        Ok(canonical_hash(&entries)?)
+    }
+}
 struct CandidateSource {
     id: String,
     workspace: PathBuf,
@@ -219,7 +243,7 @@ pub(crate) fn write_artifact(
     Ok(())
 }
 impl Database {
-    async fn collect_locked(
+    pub(crate) async fn collect_locked(
         &self,
         execution: &str,
         claim: &str,

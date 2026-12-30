@@ -288,5 +288,6 @@ pub mod check_runtime;
 pub mod coordinator;
 pub mod job_runtime;
 pub mod step_runtime;
+mod verification;
 
 pub mod chat;

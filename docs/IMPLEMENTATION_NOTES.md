@@ -130,3 +130,18 @@ The initial migration remains immutable (pinned SHA-256). The native Verify code
 - The trusted candidate reader opens the exact approved VERIFYING attempt with all required predecessors passed and all runtime/sandbox stop proofs settled. It holds the shared broker gate across bounded full-root FD traversal and reauthorization, and validates private Git metadata before/after. It includes hidden/ignored/untracked bytes, paths, modes, and directories, excludes only the verified manager Git pointer, rejects links, aliases, unsupported entries, scope drift and limits. Canonical digest covers each sorted repository, approved base SHA and full manifest; source branch drift after claim cannot change the private raw baseline.
 - A bounded hash-only scope artifact is written create-only through owner-checked no-follow directory handles, with opaque ID/size/hash and append-only scope-only diff evidence; it is not semantic criterion evidence or acceptance. No final completion or lock release is possible in this slice.
 - Actual Git/SQLite tests cover multi-repo edits/additions/deletions/ignored-file/mode changes, pinned baseline stability with source drift, outside-scope and pointer/link tampering, immutable baseline and artifact digest checks.
+
+### M6b — trusted final command evidence (in progress until acceptance gate)
+
+The final Verify Goal step re-runs the union of required repository checks and
+required command-criterion check IDs through the existing supervised Docker
+broker, regardless of earlier workflow checks. The approved raw candidate is
+rehashed before and after each check; the scoped snapshot digest must match
+its exact projection. Only actual stopped results with matching stored job,
+exit status, bounded output file sizes and SHA-256 can pass. Command artifacts
+contain the approved argv hash, relative cwd, job/check IDs and output hashes,
+not raw command output. All mapped command criteria link to the actual
+check evidence; a failed or unproven check never freezes a passing digest.
+The candidate digest binds the goal, workspace, mandatory attempts and exact
+verified artifact hashes. Final acceptance remains explicitly blocked until
+the operator acceptance and final completion predicates are implemented.

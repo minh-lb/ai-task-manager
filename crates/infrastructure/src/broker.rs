@@ -499,6 +499,27 @@ pub(crate) async fn authorize_check(
         {
             return Err(BrokerError::ScopeDenied);
         }
+    } else if kind == "verify_goal" {
+        let state: String =
+            sqlx::query_scalar("SELECT status FROM executions WHERE id=? AND claim_token=?")
+                .bind(execution)
+                .bind(claim)
+                .fetch_one(&mut **tx)
+                .await?;
+        if state != "VERIFYING"
+            || agent.is_some()
+            || !auth
+                .envelope
+                .execution
+                .steps
+                .iter()
+                .any(|s| s.id == step_id && s.kind == StepKind::VerifyGoal && s.required)
+            || !crate::verification::required_checks(&auth.envelope)
+                .iter()
+                .any(|s| s.id == check)
+        {
+            return Err(BrokerError::ScopeDenied);
+        }
     } else if kind == "agent" {
         let agent_auth = authorize(tx, execution, claim, step).await?;
         if !agent_auth.policy.approved_checks || agent_auth.policy.write_approved_scope {
