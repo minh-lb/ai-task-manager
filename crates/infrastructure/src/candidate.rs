@@ -71,6 +71,56 @@ impl CandidateManifest {
         Ok(canonical_hash(&entries)?)
     }
 }
+#[derive(Clone, Copy)]
+pub(crate) enum ManifestAuthority<'a> {
+    Verify,
+    Reviewer { session: &'a str, after_stop: bool },
+}
+pub(crate) async fn manifest_authority(
+    tx: &mut Transaction<'_, Sqlite>,
+    execution: &str,
+    claim: &str,
+    step: &str,
+    mode: ManifestAuthority<'_>,
+) -> Result<broker::ExecutionAuthority> {
+    match mode {
+        ManifestAuthority::Verify => verifier_authority(tx, execution, claim, step).await,
+        ManifestAuthority::Reviewer {
+            session,
+            after_stop,
+        } => {
+            let auth = broker::authorize_reviewer(tx, execution, claim, step).await?;
+            let n:i64 = sqlx::query_scalar("SELECT count(*) FROM step_runs s JOIN executions e ON e.id=s.execution_id WHERE s.id=? AND s.execution_id=? AND s.session_id=? AND s.status='RUNNING' AND s.runtime_kind='pi' AND e.claim_token=? AND e.status IN ('RUNNING','FIXING') AND ((?=0 AND s.launch_intent=0 AND s.stopped_confirmed=1) OR (?=1 AND s.launch_intent=1 AND s.runtime_identity_json IS NOT NULL))")
+                .bind(step).bind(execution).bind(session).bind(claim).bind(after_stop).bind(after_stop).fetch_one(&mut **tx).await?;
+            let others:i64=sqlx::query_scalar("SELECT count(*) FROM step_runs WHERE execution_id=? AND id!=? AND (status='RUNNING' OR stopped_confirmed=0)").bind(execution).bind(step).fetch_one(&mut **tx).await?;
+            let sandbox:i64=sqlx::query_scalar("SELECT count(*) FROM sandbox_jobs WHERE execution_id=? AND (stopped_confirmed=0 OR status IN ('PREPARING','SNAPSHOT_READY','CREATING','CREATED','RUNNING','INTERRUPTED'))").bind(execution).fetch_one(&mut **tx).await?;
+            if n != 1 || others != 0 || sandbox != 0 {
+                return Err(BrokerError::ScopeDenied);
+            }
+            if after_stop {
+                let raw:String=sqlx::query_scalar("SELECT runtime_identity_json FROM step_runs WHERE id=? AND execution_id=? AND session_id=?").bind(step).bind(execution).bind(session).fetch_one(&mut **tx).await?;
+                let identity: crate::process_identity::RuntimeIdentity =
+                    serde_json::from_str(&raw)?;
+                if identity.observe_stop() != crate::process_identity::StopObservation::Stopped {
+                    return Err(BrokerError::ScopeDenied);
+                }
+            }
+            Ok(auth)
+        }
+    }
+}
+impl CandidateManifest {
+    pub(crate) fn has_file(&self, repo: &str, path: &str, sha: &str) -> bool {
+        self.repositories
+            .iter()
+            .find(|r| r.repository_id == repo)
+            .is_some_and(|r| {
+                r.entries
+                    .iter()
+                    .any(|e| e.path == path && e.sha256.as_deref() == Some(sha))
+            })
+    }
+}
 struct CandidateSource {
     id: String,
     workspace: PathBuf,
@@ -249,9 +299,19 @@ impl Database {
         claim: &str,
         step: &str,
     ) -> Result<(CandidateManifest, tokio::sync::OwnedMutexGuard<()>)> {
+        self.collect_with_authority(execution, claim, step, ManifestAuthority::Verify)
+            .await
+    }
+    pub(crate) async fn collect_with_authority(
+        &self,
+        execution: &str,
+        claim: &str,
+        step: &str,
+        mode: ManifestAuthority<'_>,
+    ) -> Result<(CandidateManifest, tokio::sync::OwnedMutexGuard<()>)> {
         let gate = self.exclusive_tool_gate().await;
         let mut tx = self.pool().begin().await?;
-        let authority = verifier_authority(&mut tx, execution, claim, step).await?;
+        let authority = manifest_authority(&mut tx, execution, claim, step, mode).await?;
         let expected_hash = authority.goal_hash;
         let mut sources = Vec::new();
         for repo in &authority.envelope.repositories {
@@ -349,7 +409,7 @@ impl Database {
             .map_err(|_| BrokerError::Conflict)?;
         }
         let mut tx = self.pool().begin().await?;
-        let current = verifier_authority(&mut tx, execution, claim, step).await?;
+        let current = manifest_authority(&mut tx, execution, claim, step, mode).await?;
         if current.goal_hash != expected_hash {
             return Err(BrokerError::Conflict);
         }
@@ -412,5 +472,28 @@ impl Database {
             artifact_id: artifact,
             evidence_id: evidence,
         })
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reviewer_test_manifest() -> CandidateManifest {
+    let entries = ["src/file", "src2/file"]
+        .into_iter()
+        .map(|p| ManifestEntry {
+            repository_id: "repo".into(),
+            path: p.into(),
+            mode: "100644".into(),
+            bytes: 8,
+            sha256: Some(text_hash(b"original")),
+        })
+        .collect();
+    CandidateManifest {
+        workspace_digest: "fixture".into(),
+        changes: vec![],
+        repositories: vec![RepositoryManifest {
+            repository_id: "repo".into(),
+            base_commit: "fixture".into(),
+            entries,
+        }],
     }
 }

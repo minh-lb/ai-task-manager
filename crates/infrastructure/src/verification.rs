@@ -302,12 +302,44 @@ impl Database {
             attempts.push(json!({"stepId":s.id,"stepRunId":r.try_get::<String,_>("id")?,"attempt":r.try_get::<i64,_>("attempt")?,"fixRound":r.try_get::<i64,_>("fix_round")?}));
         }
         attempts.sort_by(|a, b| a["stepId"].as_str().cmp(&b["stepId"].as_str()));
-        let rows = sqlx::query("SELECT e.id,e.type,e.result,e.source,e.metadata_json,e.artifact_id,a.sha256,a.byte_size,a.relative_path FROM evidence e JOIN artifacts a ON a.id=e.artifact_id AND a.execution_id=e.execution_id WHERE e.execution_id=? AND e.step_run_id=? AND e.goal_hash=? AND e.workspace_digest=? ORDER BY e.id")
+        let mut review_steps = std::collections::BTreeSet::new();
+        let mut rows = sqlx::query("SELECT e.id,e.step_run_id,e.type,e.result,e.source,e.metadata_json,e.artifact_id,a.sha256,a.byte_size,a.relative_path FROM evidence e JOIN artifacts a ON a.id=e.artifact_id AND a.execution_id=e.execution_id WHERE e.execution_id=? AND e.step_run_id=? AND e.goal_hash=? AND e.workspace_digest=? ORDER BY e.id")
             .bind(execution).bind(step).bind(&auth.goal_hash).bind(&candidate.workspace_digest).fetch_all(&mut *tx).await?;
+        for s in auth.envelope.execution.steps.iter().filter(|s| {
+            auth.envelope.execution.agents.iter().any(|a| {
+                s.agent_version_id.as_deref() == Some(&a.agent_version_id)
+                    && a.tool_policy_id == atm_application::definitions::REVIEWER_POLICY
+            })
+        }) {
+            let r=sqlx::query("SELECT id,status,failure_reason FROM step_runs WHERE execution_id=? AND step_id=? ORDER BY fix_round DESC,attempt DESC LIMIT 1").bind(execution).bind(&s.id).fetch_optional(&mut *tx).await?.ok_or(BrokerError::Conflict)?;
+            let sid: String = r.try_get("id")?;
+            let status: String = r.try_get("status")?;
+            let reason: Option<String> = r.try_get("failure_reason")?;
+            if status == "PASSED" {
+                // A passed review of older bytes can never justify this candidate.
+                let review_rows=sqlx::query("SELECT e.id,e.step_run_id,e.type,e.result,e.source,e.metadata_json,e.artifact_id,a.sha256,a.byte_size,a.relative_path FROM evidence e JOIN artifacts a ON a.id=e.artifact_id AND a.execution_id=e.execution_id WHERE e.execution_id=? AND e.step_run_id=? AND e.goal_hash=? AND e.workspace_digest=? AND e.type='review' AND e.source='structured_reviewer'")
+                    .bind(execution).bind(&sid).bind(&auth.goal_hash).bind(&candidate.workspace_digest).fetch_all(&mut *tx).await?;
+                if review_rows.len() != 1 {
+                    return Err(BrokerError::Conflict);
+                }
+                review_steps.insert(sid);
+                rows.extend(review_rows);
+            } else if s.required || reason.as_deref() == Some("REVIEW_MATERIAL_FINDINGS") {
+                return Err(BrokerError::Conflict);
+            }
+        }
+        let review_links=sqlx::query("SELECT c.criterion_id,c.evidence_id FROM criterion_evidence c JOIN evidence e ON e.id=c.evidence_id AND e.goal_id=c.goal_id WHERE e.execution_id=? AND e.goal_hash=? AND e.workspace_digest=? AND e.type='review'")
+            .bind(execution).bind(&auth.goal_hash).bind(&candidate.workspace_digest).fetch_all(&mut *tx).await?;
+        let links: std::collections::BTreeSet<(String, String)> = review_links
+            .into_iter()
+            .map(|r| Ok((r.try_get("criterion_id")?, r.try_get("evidence_id")?)))
+            .collect::<std::result::Result<_, sqlx::Error>>()?;
         tx.commit().await?;
         let mut evidence: Vec<Value> = Vec::new();
         let mut checked = std::collections::BTreeSet::new();
         let mut diff_count = 0;
+        let mut reviewed = std::collections::BTreeSet::new();
+        let mut review_criteria = std::collections::BTreeSet::new();
 
         for r in rows {
             let id: String = r.try_get("artifact_id")?;
@@ -334,6 +366,15 @@ impl Database {
                         return Err(BrokerError::Conflict);
                     }
                 }
+                ("review", "structured_reviewer") => {
+                    let sid: String = r.try_get("step_run_id")?;
+                    if !review_steps.contains(&sid)
+                        || !reviewed.insert(sid)
+                        || metadata["advisory"] != true
+                    {
+                        return Err(BrokerError::Conflict);
+                    }
+                }
                 _ => return Err(BrokerError::Conflict),
             }
             // Files are bounded and private; do not persist or expose their bytes.
@@ -350,11 +391,35 @@ impl Database {
             {
                 return Err(BrokerError::Conflict);
             }
-            evidence.push(json!({"id":r.try_get::<String,_>("id")?,"type":r.try_get::<String,_>("type")?,"result":"pass","artifactId":id,"sha256":hash}));
+            let evidence_id: String = r.try_get("id")?;
+            if kind == "review" {
+                for criterion in crate::review_evidence::verified_review_criteria(
+                    &bytes,
+                    &auth.envelope,
+                    &candidate,
+                )? {
+                    if !links.contains(&(criterion.clone(), evidence_id.clone())) {
+                        return Err(BrokerError::Conflict);
+                    }
+                    review_criteria.insert(criterion);
+                }
+            }
+            evidence.push(
+                json!({"id":evidence_id,"type":kind,"result":"pass","artifactId":id,"sha256":hash}),
+            );
         }
-        if diff_count != 1 || checked.len() != required_checks(&auth.envelope).len() {
+        if diff_count != 1
+            || checked.len() != required_checks(&auth.envelope).len()
+            || reviewed != review_steps
+            || auth.envelope.goal.acceptance_criteria.iter().any(|c| {
+                c.required
+                    && c.method == CriterionMethod::Review
+                    && !review_criteria.contains(&c.id)
+            })
+        {
             return Err(BrokerError::Conflict);
         }
+        evidence.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
         let digest = canonical_hash(
             &json!({"goalHash":auth.goal_hash,"workspaceDigest":candidate.workspace_digest,"mandatoryAttempts":attempts,"evidence":evidence}),
         )?;

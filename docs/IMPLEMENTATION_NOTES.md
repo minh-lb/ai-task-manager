@@ -145,3 +145,18 @@ check evidence; a failed or unproven check never freezes a passing digest.
 The candidate digest binds the goal, workspace, mandatory attempts and exact
 verified artifact hashes. Final acceptance remains explicitly blocked until
 the operator acceptance and final completion predicates are implemented.
+
+### M6c — structured advisory Reviewer
+
+The manager captures the exact approved candidate before a reserved read-only
+Reviewer launches, and rehashes it after actual process-group stop and bridge
+drain. The strict bounded schema contains one assessment for every required
+criterion, controlled rationale categories, and concrete approved file paths
+with exact hashes. No arbitrary model prose, source bytes, credentials or host
+paths enter the review artifacts. A non-matching rationale is a material
+finding and blocks; missing or invalid evidence also blocks. A successful
+Reviewer step is advisory only. The final verifier requires the latest passed
+review attempt and matching workspace digest, revalidates immutable artifact
+bytes and criterion links, includes it in the candidate digest, and refuses
+required review criteria without matching assessment evidence. Operator
+acceptance and the completion transaction remain separate.

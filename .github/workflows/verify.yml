@@ -95,6 +95,7 @@ jobs:
           cargo test --locked -p atm-infrastructure --test scheduler goal_bridge_production_requires_live_readonly_job -- --nocapture
           cargo test --locked -p atm-infrastructure --test scheduler chat_bridge_production_live_read_only_job -- --nocapture
           cargo test --locked -p atm-infrastructure --test scheduler supervised_agent_inert_process_has_no_model_success_and_preserves_identity -- --nocapture
+          cargo test --locked -p atm-infrastructure --test scheduler supervised_reviewer_structured_rpc_fixture -- --nocapture
           cargo test --locked -p atm-infrastructure --test scheduler tester_broker_check_id_only_and_actual_result -- --nocapture
           python3 runtime/pi/test_launcher.py --bridge
           python3 runtime/pi/test_launcher.py --bridge-unavailable

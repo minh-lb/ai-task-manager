@@ -3601,3 +3601,117 @@ async fn final_verifier_scope_can_snapshot_only_required_check_ids() {
     );
     assert_eq!(count(&f.db,"SELECT count(*) FROM executions WHERE candidate_digest IS NOT NULL OR status='COMPLETED'").await,0);
 }
+
+#[tokio::test]
+async fn supervised_reviewer_structured_rpc_fixture_requires_real_scope_and_stop_proof() {
+    use atm_application::{
+        definitions::{REVIEWER_POLICY, text_hash},
+        settings::CredentialInput,
+    };
+    use atm_infrastructure::step_runtime::AgentStepResult;
+    use std::os::unix::fs::PermissionsExt;
+    for rationale in ["matches_criterion", "missing_test"] {
+        let f = Fixture::new().await;
+        let (c, step) = broker_fixture(&f, 0, REVIEWER_POLICY, "src").await;
+        let runtime = f.temp.path().join("review-test-runtime");
+        let pkg = runtime.join("node_modules/@earendil-works/pi-coding-agent");
+        std::fs::create_dir_all(pkg.join("dist/bundle")).unwrap();
+        std::fs::write(pkg.join("package.json"),r#"{"name":"@earendil-works/pi-coding-agent","version":"1.12.0","bin":{"pi":"dist/bundle/cli.js"}}"#).unwrap();
+        std::fs::write(pkg.join("dist/bundle/cli.js"), "// protocol fixture").unwrap();
+        std::fs::write(runtime.join("bridge.ts"), "// protocol fixture").unwrap();
+        let answer=serde_json::json!({"assessments":[{"criterionId":"manual","rationale":rationale,"references":[{"repositoryId":f.repos[0],"path":"src/file","sha256":text_hash(b"original")}]}]}).to_string();
+        // Test-only RPC process, never a provider. It is actually started,
+        // handshaken, awaited, and stopped through the production supervisor.
+        let script = format!(
+            r#"#!/usr/bin/python3
+import json,sys
+if sys.argv[1:] == ["--version"]:
+    print("v24.24.0")
+    sys.exit(0)
+def send(v): print(json.dumps(v),flush=True)
+for line in sys.stdin:
+    q=json.loads(line)
+    t=q["type"]
+    r={{"type":"response","id":q["id"],"command":t,"success":True}}
+    if t=="get_state":
+        r["data"]={{"model":{{"provider":"openai","id":"gpt-5.2"}},"isStreaming":False,"isCompacting":False,"pendingMessageCount":0}}
+    elif t=="prompt":
+        r["data"]={{"disposition":"started"}}
+    elif t=="get_last_assistant_text":
+        r["data"]={{"text":{}}}
+    else:
+        sys.exit(3)
+    send(r)
+    if t=="prompt":
+        send({{"type":"message_end","message":{{"role":"assistant","stopReason":"stop"}}}})
+        send({{"type":"agent_settled","aborted":False}})
+"#,
+            serde_json::to_string(&answer).unwrap()
+        );
+        let node = runtime.join("node");
+        std::fs::write(&node, script).unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+        f.db.configure_pi_runtime(&node, &runtime).await.unwrap();
+        let provider: (String, i64) = sqlx::query_as("SELECT id,revision FROM providers LIMIT 1")
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+        f.db.set_provider_credential(
+            &provider.0,
+            CredentialInput {
+                revision: provider.1,
+                credential: "review-fixture-not-real-key".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let result =
+            f.db.run_agent_step(&c.id, &c.claim_token, &step)
+                .await
+                .unwrap();
+        let launched: i64 = sqlx::query_scalar("SELECT launch_intent FROM step_runs WHERE id=?")
+            .bind(&step)
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+        if std::env::var("ATM_TEST_PI_SOCKET").as_deref() == Ok("1") || launched == 1 {
+            assert_eq!(
+                result,
+                if rationale == "matches_criterion" {
+                    AgentStepResult::Passed
+                } else {
+                    AgentStepResult::Blocked
+                }
+            );
+            let row:(String,String,String)=sqlx::query_as("SELECT e.result,e.source,e.workspace_digest FROM evidence e WHERE e.step_run_id=? AND e.type='review'").bind(&step).fetch_one(f.db.pool()).await.unwrap();
+            assert_eq!(
+                row.0,
+                if rationale == "matches_criterion" {
+                    "pass"
+                } else {
+                    "fail"
+                }
+            );
+            assert_eq!(row.1, "structured_reviewer");
+            assert_eq!(row.2.len(), 64);
+        } else {
+            assert!(matches!(
+                result,
+                AgentStepResult::Failed | AgentStepResult::Blocked
+            ));
+            assert_eq!(
+                count(&f.db, "SELECT count(*) FROM evidence WHERE type='review'").await,
+                0
+            );
+        }
+        assert_eq!(
+            count(
+                &f.db,
+                "SELECT count(*) FROM executions WHERE status='COMPLETED'"
+            )
+            .await,
+            0
+        );
+        assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 1);
+    }
+}
