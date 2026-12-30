@@ -1,3 +1,4 @@
+mod control;
 use atm_infrastructure::{DataDirectory, Database};
 use atm_server::{AppState, openapi, router, router_with_web};
 use axum::http::HeaderValue;
@@ -35,6 +36,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut dev_fake_goals = false;
     let mut pi_runtime = None;
     let mut pi_node = None;
+    let mut offline_command = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--data-dir" => data = Some(PathBuf::from(args.next().ok_or("missing data dir")?)),
@@ -47,6 +49,27 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 pi_node = Some(PathBuf::from(args.next().ok_or("missing Pi Node path")?))
             }
             "--port" => port = args.next().ok_or("missing port")?.parse()?,
+            "backup" => {
+                let target = PathBuf::from(args.next().ok_or("missing backup destination")?);
+                let include = match args.next().as_deref() {
+                    None => false,
+                    Some("--include-credentials") if args.next().is_none() => true,
+                    _ => return Err(
+                        "usage: atm-server [--data-dir DIR] backup DEST [--include-credentials]"
+                            .into(),
+                    ),
+                };
+                offline_command = Some((false, target, include));
+                break;
+            }
+            "restore" => {
+                let archive = PathBuf::from(args.next().ok_or("missing backup archive")?);
+                if args.next().is_some() {
+                    return Err("usage: atm-server --data-dir FRESH_DIR restore ARCHIVE".into());
+                }
+                offline_command = Some((true, archive, false));
+                break;
+            }
             "skill" => {
                 let action = args.next().ok_or("missing skill action")?;
                 match action.as_str() {
@@ -75,6 +98,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 );
             }
         }
+    }
+    if let Some((restore, archive, include)) = offline_command {
+        if web.is_some()
+            || port != 0
+            || pi_runtime.is_some()
+            || pi_node.is_some()
+            || dev_fake_goals
+            || skill_command.is_some()
+        {
+            return Err("Offline backup/restore does not accept runtime/server flags".into());
+        }
+        if restore {
+            let target = data.ok_or("Restore requires an explicit fresh --data-dir")?;
+            let result = atm_infrastructure::backup::restore_data(&archive, &target).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        } else {
+            let source = match data {
+                Some(p) => p,
+                None => default_data_dir()?,
+            };
+            let result =
+                atm_infrastructure::backup::backup_data(&source, &archive, include).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        return Ok(());
     }
     let data = DataDirectory::open(&match data {
         Some(p) => p,
@@ -123,6 +171,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let addr = listener.local_addr()?;
     let (state, token) = AppState::new(db.clone(), addr);
     let state = state.with_dev_fake_goals(dev_fake_goals);
+    let app_shutdown = state.shutdown_signal();
     let app = match web {
         Some(dir) => {
             let csp = HeaderValue::from_str(std::fs::read_to_string(dir.join("csp.txt"))?.trim())?;
@@ -130,13 +179,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         None => router(state),
     };
+    let (control_stop, mut control_rx) = tokio::sync::watch::channel(false);
+    let control =
+        control::ControlServer::start(data.path(), format!("http://{addr}"), control_stop.clone())?;
     // Fragment is consumed once by the same-origin browser UI, never sent as a URL query.
     println!("http://{addr}/#token={token}");
     let (dispatch_stop, dispatcher) = db.start_coordinator();
     let stopping = dispatch_stop.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            tokio::select! {_=tokio::signal::ctrl_c()=>{}, _=control_rx.wait_for(|stop|*stop)=>{}}
+            control_stop.send_replace(true);
+            app_shutdown.send_replace(true);
             stopping.send_replace(true);
         })
         .await?;
@@ -153,5 +207,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
     }
     db.close().await;
+    control.close().await;
     Ok(())
 }

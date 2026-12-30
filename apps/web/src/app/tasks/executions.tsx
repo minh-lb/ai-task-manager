@@ -5,6 +5,7 @@ import type { S,Task } from "./model";
 import { cleanupAllowed,cleanupCommand,cleanupResultKind,humanStatus } from "./model";
 import { pathId,useSnapshot,useMutation } from "./hooks";
 import { useText } from "./text";
+import { buildExecutionReport,executionReportFilename,formatExecutionReport,reportMatchesSelection,type ReportFormat } from "./report-export";
 import styles from "./task-chat.module.css";
 
 // Local adapter for the M7 read-model routes. The generated schema is regenerated
@@ -18,9 +19,7 @@ type QueueView={enabled:boolean;position:number|null;reason:string|null;notBefor
 type StepView={id:string;stepId:string;kind:string;attempt:number;fixRound:number;status:string;agentVersionId:string|null;
   startedAt:string|null;finishedAt:string|null;exitCode:number|null;failureReason:string|null;stoppedConfirmed:boolean;required:boolean;retryNotBefore:string|null;};
 type EvidenceView={id:string;executionId:string;stepRunId:string;goalId:string;goalHash:string;workspaceDigest:string;type:string;result:string;source:string;artifactId:string|null;sha256:string|null;byteSize:number|null;mediaType:string|null;criterionIds:string[];createdAt:string;};
-type RepositoryView={repositoryId:string;sourceBranch:string;baseCommit:string;workingBranch:string;workspacePath:string;provisioningStatus:string;resultCommit:string|null;diffDigest:string|null};
-type CheckView={checkId:string;repositoryId:string;expectedExitCode:number;evidenceIds:string[];latestJob:{id:string;stepRunId:string;status:string;stoppedConfirmed:boolean;exitCode:number|null;errorCode:string|null;truncated:boolean;stdoutHash:string|null;stderrHash:string|null;createdAt:string;finishedAt:string|null}|null;};
-type ExecutionSummary={execution:ExecutionView;goal:S["Goal"];repositories:RepositoryView[];steps:StepView[];evidence:EvidenceView[];mandatoryChecks:CheckView[];risks:string[]};
+type ExecutionSummary=S["ExecutionSummary"];
 type ExecutionPage={items:ExecutionView[];nextCursor:number|null;queue:QueueView|null;latestGoalJob:S["GoalJob"]|null};
 type LogItem={seq:number;type:string;time:string;stepRunId:string|null;revision:number|null};
 type LogPage={items:LogItem[];nextCursor:number|null};
@@ -88,6 +87,41 @@ function WorkspaceCleanup({execution,summary,snapshotError,refresh}:{execution:E
     {op.busy&&<p role="status">{tx("Waiting for cleanup result…")}</p>}
   </section>;
 }
+function ExportReport({execution,summary,snapshotError}:{execution:ExecutionView;summary:ExecutionSummary;snapshotError:string}){
+  const tx=useText();
+  const [error,setError]=useState("");
+  const available=!snapshotError&&reportMatchesSelection(summary,execution);
+  const download=(format:ReportFormat)=>{
+    if(!available)return;
+    setError("");
+    try{
+      const filename=executionReportFilename(execution,format);
+      const body=formatExecutionReport(buildExecutionReport(summary),format);
+      const file=new Blob([body],{type:format==="json"?"application/json;charset=utf-8":"text/markdown;charset=utf-8"});
+      const url=URL.createObjectURL(file);
+      const anchor=document.createElement("a");
+      try{
+        anchor.href=url;anchor.download=filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+      }finally{
+        anchor.remove();
+        setTimeout(()=>URL.revokeObjectURL(url),1000);
+      }
+    }catch{
+      setError(tx("Could not prepare the local report download."));
+    }
+  };
+  return <section className={styles.panel}><h3>{tx("Export execution report")}</h3>
+    <p>{tx("Downloads the selected server snapshot locally. The report includes Goal, result and evidence metadata, not artifact contents or provider credentials. Review it before sharing.")}</p>
+    {!available&&<p role="status">{tx("Refresh the exact execution summary before exporting.")}</p>}
+    <div className={styles.actions}>
+      <button disabled={!available} onClick={()=>download("md")}>{tx("Download Markdown report")}</button>
+      <button disabled={!available} onClick={()=>download("json")}>{tx("Download JSON report")}</button>
+    </div>
+    {error&&<p role="alert" className={styles.alert}>{error}</p>}
+  </section>;
+}
 function Summary({execution,refresh}:{execution:ExecutionView;refresh:()=>void}){
   const tx=useText();
   const load=useCallback((signal:AbortSignal)=>getOperation<ExecutionSummary>("/executions/"+pathId(execution.id)+"/summary",signal),[execution.id]);
@@ -95,6 +129,7 @@ function Summary({execution,refresh}:{execution:ExecutionView;refresh:()=>void})
   if(!state.data)return state.error?<p role="alert" className={styles.alert}>{state.error}</p>:<p>{tx("Loading summary…")}</p>;
   const result=state.data;
   return <section className={styles.detail}>{state.error&&<p role="alert" className={styles.alert}>{state.error}</p>}<h3>Execution summary · Goal v{result.execution.goalVersion}</h3><p>{result.goal.objective}</p>
+    <ExportReport execution={execution} summary={result} snapshotError={state.error}/>
     <h3>{tx("Repositories")}</h3>{result.repositories.map(r=><div key={r.repositoryId} className={styles.panel}><strong>{r.repositoryId}</strong><dl>
       <dt>{tx("Source")}</dt><dd>{r.sourceBranch} · {r.baseCommit}</dd><dt>{tx("Working branch")}</dt><dd>{r.workingBranch}</dd><dt>{tx("Workspace")}</dt><dd>{r.workspacePath}</dd><dt>{tx("Provisioning")}</dt><dd>{r.provisioningStatus}</dd><dt>{tx("Result")}</dt><dd>{r.resultCommit??"Not recorded"}</dd><dt>{tx("Diff digest")}</dt><dd>{r.diffDigest??"Not recorded"}</dd></dl></div>)}
     <WorkspaceCleanup execution={execution} summary={result} snapshotError={state.error} refresh={()=>{state.refresh();refresh();}}/>

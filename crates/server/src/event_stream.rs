@@ -61,6 +61,13 @@ pub async fn upgrade(
         return Err(ApiError::forbidden());
     }
     state.session(&headers, false)?;
+    if *state.shutdown_signal().borrow() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "RUNTIME_UNAVAILABLE",
+            "Manager is stopping",
+        ));
+    }
     let permit = SLOTS.try_acquire().map_err(|_| {
         ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -139,6 +146,15 @@ async fn emit(
 }
 
 async fn stream(mut socket: WebSocket, state: AppState, headers: HeaderMap) {
+    let mut shutdown = state.shutdown_signal().subscribe();
+    // Replay/live transport is read-only and durable outbox remains authoritative.
+    // Interrupt all phases on manager shutdown, including clients that never subscribe.
+    let stopped = tokio::select! {biased;_=shutdown.wait_for(|stop|*stop)=>true,_=stream_events(&mut socket,state,headers)=>false};
+    if stopped {
+        let _ = timeout(SEND_LIMIT, socket.send(Message::Close(None))).await;
+    }
+}
+async fn stream_events(socket: &mut WebSocket, state: AppState, headers: HeaderMap) {
     let first = match timeout(Duration::from_secs(5), socket.recv()).await {
         Ok(Some(Ok(Message::Text(text)))) => serde_json::from_str::<Request>(&text),
         _ => return,
@@ -146,7 +162,7 @@ async fn stream(mut socket: WebSocket, state: AppState, headers: HeaderMap) {
     let mut cursor = match first {
         Ok(Request::Subscribe { after }) if after >= 0 => after,
         _ => {
-            resync(&mut socket).await;
+            resync(socket).await;
             return;
         }
     };
@@ -156,14 +172,14 @@ async fn stream(mut socket: WebSocket, state: AppState, headers: HeaderMap) {
     let mut batch = match page(&state, cursor).await {
         Ok(batch) => batch,
         Err(_) => {
-            resync(&mut socket).await;
+            resync(socket).await;
             return;
         }
     };
     // Fixed high-water from the first database snapshot. Later commits are
     // retained in SQLite and drained in order only after the replay boundary.
     let high_water = batch.latest_cursor;
-    if !send(&mut socket, Frame::Subscribed { high_water }).await {
+    if !send(socket, Frame::Subscribed { high_water }).await {
         return;
     }
     while cursor < high_water {
@@ -171,25 +187,16 @@ async fn stream(mut socket: WebSocket, state: AppState, headers: HeaderMap) {
             return;
         }
         let before = cursor;
-        if !emit(
-            &mut socket,
-            &mut cursor,
-            batch,
-            high_water,
-            &state,
-            &headers,
-        )
-        .await
-            || cursor == before
+        if !emit(socket, &mut cursor, batch, high_water, &state, &headers).await || cursor == before
         {
-            resync(&mut socket).await;
+            resync(socket).await;
             return;
         }
         if cursor < high_water {
             batch = match page(&state, cursor).await {
                 Ok(batch) => batch,
                 Err(_) => {
-                    resync(&mut socket).await;
+                    resync(socket).await;
                     return;
                 }
             };
@@ -197,7 +204,7 @@ async fn stream(mut socket: WebSocket, state: AppState, headers: HeaderMap) {
             break;
         }
     }
-    if !send(&mut socket, Frame::Ready { cursor }).await {
+    if !send(socket, Frame::Ready { cursor }).await {
         return;
     }
     let mut poll = interval(Duration::from_millis(500));
@@ -217,16 +224,16 @@ async fn stream(mut socket: WebSocket, state: AppState, headers: HeaderMap) {
                 if state.session(&headers,false).is_err(){return;}
                 let batch=match page(&state,cursor).await{
                     Ok(batch)=>batch,
-                    Err(_)=>{resync(&mut socket).await;return;}
+                    Err(_)=>{resync(socket).await;return;}
                 };
                 let through=batch.latest_cursor;
                 let before=cursor;
-                if !emit(&mut socket,&mut cursor,batch,through,&state,&headers).await || (through>before && before==cursor){
-                    resync(&mut socket).await;return;
+                if !emit(socket,&mut cursor,batch,through,&state,&headers).await || (through>before && before==cursor){
+                    resync(socket).await;return;
                 }
                 if last_heartbeat.elapsed()>=HEARTBEAT {
                     if awaiting_pong{return;}
-                    if !send(&mut socket,Frame::Heartbeat{cursor}).await{return;}
+                    if !send(socket,Frame::Heartbeat{cursor}).await{return;}
                     if !matches!(timeout(SEND_LIMIT,socket.send(Message::Ping(Vec::new().into()))).await,Ok(Ok(()))){return;}
                     awaiting_pong=true;
                     last_heartbeat=Instant::now();

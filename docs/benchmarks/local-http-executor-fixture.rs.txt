@@ -1,0 +1,20 @@
+//! Executor-only local test harness, NOT the manager binary or a shipped fallback.
+//! The sandbox denies Unix socket bind; use actual read/write HTTP + WS router,
+//! private synthetic SQLite and normal shutdown signal, no Pi/provider config.
+use atm_infrastructure::{DataDirectory,Database};
+use atm_server::{AppState,router};
+use std::{error::Error,path::PathBuf,os::unix::fs::PermissionsExt};
+#[tokio::main]
+async fn main()->Result<(),Box<dyn Error>>{
+    let args:Vec<_>=std::env::args().skip(1).collect();
+    if args.len()!=4||args[0]!="--data-dir"||args[2]!="--port"||args[3]!="0"{return Err("test fixture requires exact synthetic data and port0".into());}
+    let path=PathBuf::from(&args[1]);let parent=path.parent().ok_or("fixture parent missing")?;
+    if path.file_name().and_then(|s|s.to_str())!=Some("data")||!parent.file_name().and_then(|s|s.to_str()).is_some_and(|name|name.starts_with("atm-benchmark-"))||std::fs::symlink_metadata(parent)?.permissions().mode()&0o077!=0||path.exists(){return Err("fixture refuses non-new synthetic data root".into());}
+    let data=DataDirectory::open(&path)?;let db=Database::open(data.path()).await?;
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let addr=listener.local_addr()?;
+    let (state,token)=AppState::new(db.clone(),addr);let app_stop=state.shutdown_signal();let app=router(state);
+    println!("http://{addr}/#token={token}");let (dispatch_stop,dispatcher)=db.start_coordinator();let signal=dispatch_stop.clone();
+    axum::serve(listener,app).with_graceful_shutdown(async move{let _=tokio::signal::ctrl_c().await;app_stop.send_replace(true);signal.send_replace(true);}).await?;
+    dispatch_stop.send_replace(true);let _=tokio::time::timeout(std::time::Duration::from_secs(30),dispatcher).await;
+    db.close().await;Ok(())
+}
