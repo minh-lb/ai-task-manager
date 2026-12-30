@@ -5272,3 +5272,196 @@ async fn cleanup_recovers_durable_intent_after_detach_or_removal() {
         assert!(f.db.acceptance_artifact(&artifact).await.is_ok());
     }
 }
+
+#[tokio::test]
+async fn offline_backup_restore_preserves_history_and_inert_workspace_disables_dispatch() {
+    use atm_application::{
+        settings::CredentialInput,
+        tasks::{Priority, StartMode, TaskStatus},
+    };
+    use atm_infrastructure::backup::{backup_data, restore_data};
+    let f = Fixture::new().await;
+    let (c, _, artifact) = completed_cleanup_fixture(&f).await;
+    let source = f.dir.path().to_owned();
+    let archive = f.temp.path().join("backup");
+    let restored = f.temp.path().join("restored");
+    let proof = f.db.acceptance_artifact(&artifact).await.unwrap();
+    let queued = f
+        .task(
+            "restore queued",
+            &f.project,
+            vec![f.repos[1].clone()],
+            Priority::Normal,
+            StartMode::Auto,
+        )
+        .await;
+    let provider: (String, i64) = sqlx::query_as("SELECT id,revision FROM providers LIMIT 1")
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    f.db.set_provider_credential(
+        &provider.0,
+        CredentialInput {
+            revision: provider.1,
+            credential: "synthetic-fixture-key-not-real".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let original = c.repositories[0].workspace_path.join("src/inert");
+    std::fs::write(&original, b"retained operator bytes").unwrap();
+    assert!(
+        backup_data(&source, &archive, false).await.is_err(),
+        "live singleton lock must block backup"
+    );
+    assert!(!archive.exists());
+    f.db.close().await;
+    drop(f.dir);
+    let summary = backup_data(&source, &archive, false).await.unwrap();
+    assert!(!summary.credentials_included);
+    assert!(archive.join("manifest.json").exists());
+    assert!(!archive.join("data/secrets").exists());
+    let result = restore_data(&archive, &restored).await.unwrap();
+    assert_eq!(result.disabled_queue_entries, 1);
+    assert_eq!(result.cleared_credentials, 1);
+    let restored_ws = restored
+        .join("restored-workspaces/current")
+        .join(&c.id)
+        .join(&c.repositories[0].repository_id)
+        .join("src/inert");
+    assert_eq!(
+        std::fs::read(restored_ws).unwrap(),
+        b"retained operator bytes"
+    );
+    assert!(!restored.join("workspaces").exists());
+    assert!(original.exists());
+    let guard = DataDirectory::open(&restored).unwrap();
+    let db = Database::open(guard.path()).await.unwrap();
+    assert_eq!(db.integrity().await.unwrap(), "ok");
+    assert_eq!(db.acceptance_artifact(&artifact).await.unwrap(), proof);
+    assert_eq!(
+        db.get_task(&c.task_id).await.unwrap().item.status,
+        TaskStatus::Completed
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM execution_repositories WHERE provisioning_status='CLEANUP_NEEDED'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        db.get_task(&queued.id).await.unwrap().item.status,
+        TaskStatus::Queued
+    );
+    assert!(
+        db.get_task(&queued.id)
+            .await
+            .unwrap()
+            .item
+            .allowed_commands
+            .contains(&"run".to_owned())
+    );
+    assert_eq!(
+        count(&db, "SELECT count(*) FROM queue_entries WHERE enabled=1").await,
+        0
+    );
+    assert!(db.claim_next(chrono::Utc::now()).await.unwrap().is_none());
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM providers WHERE credential_ref IS NOT NULL"
+        )
+        .await,
+        0
+    );
+    db.close().await;
+    drop(guard);
+    assert!(
+        restore_data(&archive, &restored).await.is_err(),
+        "never overwrite an existing target"
+    );
+    let tamper = f.temp.path().join("tampered-restore");
+    std::fs::write(
+        archive
+            .join("data/artifacts")
+            .join(&c.id)
+            .join(format!("{artifact}.json")),
+        b"changed",
+    )
+    .unwrap();
+    assert!(restore_data(&archive, &tamper).await.is_err());
+    assert!(!tamper.exists());
+}
+#[tokio::test]
+async fn offline_backup_rejects_unreconciled_execution_even_after_lock_release() {
+    use atm_infrastructure::backup::backup_data;
+    let f = Fixture::new().await;
+    let (_c, _step) = broker_fixture(&f, 0, DEVELOPER_POLICY, "src").await;
+    let source = f.dir.path().to_owned();
+    let dest = f.temp.path().join("uncertain-backup");
+    f.db.close().await;
+    drop(f.dir);
+    assert!(backup_data(&source, &dest, false).await.is_err());
+    assert!(!dest.exists());
+}
+
+#[tokio::test]
+async fn offline_backup_credentials_are_explicit_and_migration_tamper_is_rejected() {
+    use atm_application::settings::CredentialInput;
+    use atm_infrastructure::backup::{backup_data, restore_data};
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new().await;
+    let provider: (String, i64) = sqlx::query_as("SELECT id,revision FROM providers LIMIT 1")
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    f.db.set_provider_credential(
+        &provider.0,
+        CredentialInput {
+            revision: provider.1,
+            credential: "synthetic-backup-opt-in".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let reference: String = sqlx::query_scalar("SELECT credential_ref FROM providers WHERE id=?")
+        .bind(&provider.0)
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    let source = f.dir.path().to_owned();
+    let archive = f.temp.path().join("private-credential-backup");
+    let restored = f.temp.path().join("private-restored");
+    f.db.close().await;
+    drop(f.dir);
+    let backup = backup_data(&source, &archive, true).await.unwrap();
+    assert!(backup.credentials_included);
+    let secret = archive.join("data/secrets").join(&reference);
+    assert_eq!(
+        std::fs::symlink_metadata(&secret)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let restored_result = restore_data(&archive, &restored).await.unwrap();
+    assert!(restored_result.credentials_included);
+    assert_eq!(restored_result.cleared_credentials, 0);
+    let guard = DataDirectory::open(&restored).unwrap();
+    let db = Database::open(guard.path()).await.unwrap();
+    assert!(db.get_provider(&provider.0).await.unwrap().item.configured);
+    db.close().await;
+    drop(guard);
+    // A structurally intact SQLite file with a corrupted applied migration checksum is not accepted as an app backup.
+    let original = DataDirectory::open(&source).unwrap();
+    let db = Database::open(original.path()).await.unwrap();
+    sqlx::query("UPDATE _sqlx_migrations SET checksum=x'00' WHERE version=(SELECT MIN(version) FROM _sqlx_migrations)").execute(db.pool()).await.unwrap();
+    db.close().await;
+    drop(original);
+    let bad = f.temp.path().join("corrupted-ledger-backup");
+    assert!(backup_data(&source, &bad, false).await.is_err());
+    assert!(!bad.exists());
+}

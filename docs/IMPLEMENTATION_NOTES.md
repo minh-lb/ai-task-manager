@@ -272,3 +272,27 @@ files of known-stopped terminal executions without live jobs or locks. Any
 artifact row (even if no evidence row references it), actual check outputs,
 logs, evidence and unknown/link/foreign entries are preserved. No arbitrary
 filesystem path or caller-controlled retention timestamp is exposed by HTTP.
+
+
+### M8 — local npm distribution, offline backup, and measured readiness
+
+Platform-native package candidates include the Rust server, static Next export,
+trusted pinned Pi dependency bundle, local CLI and version/checksum manifest.
+`atm start` remains foreground, with an authenticated owner-only per-instance
+Unix socket for status/stop (no stale PID signal or HTTP shutdown). The same
+manager shutdown signal closes live and not-yet-subscribed durable WS clients
+before draining jobs. Offline backup requires singleton ownership and known
+stopped/reconciled workers, checks current migration ledger/schema/integrity
+and every referenced artifact, and stages a bounded private manifest bundle.
+Restore verifies the bundle into a fresh root, applies supported migrations,
+retains artifact/history and inert worktree bytes, disables copied dispatch, and
+requires reentry of credentials unless explicitly backed up. No live physical
+workspace identity is remapped.
+
+The package-smoke matrix builds/install-tests actual native npm candidates on
+Linux/macOS x64/arm64, without publishing. Native Unix control/actual artifact
+proof and the release-built benchmark remain CI gates; writable execution stays
+limited to the proven Linux Docker boundary. A preliminary debug local
+HTTP/WS fixture baseline is recorded in `docs/benchmarks/2026-12-30-local-http-preview.json`
+with actual p95 data and its executor-control limitation, not a final packaged
+release claim. See [packaging](PACKAGING.md) for precise commands and caveats.

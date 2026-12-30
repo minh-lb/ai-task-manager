@@ -59,6 +59,7 @@ pub struct AppState {
     origin: String,
     cookie_name: String,
     auth: Arc<Mutex<Auth>>,
+    shutdown: tokio::sync::watch::Sender<bool>,
 }
 impl AppState {
     pub fn new(db: Database, addr: SocketAddr) -> (Self, String) {
@@ -71,12 +72,17 @@ impl AppState {
             origin: format!("http://{host}"),
             host,
             cookie_name: format!("atm_session_{}", addr.port()),
+            shutdown: tokio::sync::watch::channel(false).0,
             auth: Arc::new(Mutex::new(Auth {
                 bootstrap: Some((secret.clone(), Instant::now() + BOOTSTRAP_TTL)),
                 session: None,
             })),
         };
         (state, secret)
+    }
+    /// Used only by the trusted local manager to drain read-only event sockets.
+    pub fn shutdown_signal(&self) -> tokio::sync::watch::Sender<bool> {
+        self.shutdown.clone()
     }
     pub fn with_dev_fake_goals(mut self, enabled: bool) -> Self {
         self.dev_fake_goals = enabled;
