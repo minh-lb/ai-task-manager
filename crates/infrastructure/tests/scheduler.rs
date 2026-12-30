@@ -4897,3 +4897,378 @@ async fn docker_production_exhausted_corrective_round_fails_and_releases_stopped
         );
     }
 }
+
+#[tokio::test]
+async fn cleanup_terminal_workspace_requires_exact_revision_and_dirty_confirmation() {
+    use atm_application::tasks::{
+        AcceptanceCommand, AcceptanceDecision, CleanupCommand, TaskStatus,
+    };
+    let f = Fixture::new().await;
+    let (c, d) = manual_candidate_fixture(&f).await;
+    let revision = |eid: String| {
+        let db = f.db.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT revision FROM executions WHERE id=?")
+                .bind(eid)
+                .fetch_one(db.pool())
+                .await
+                .unwrap()
+        }
+    };
+    let workspace = c.repositories[0].workspace_path.clone();
+    let active = CleanupCommand {
+        revision: revision(c.id.clone()).await,
+        confirm_dirty: true,
+    };
+    assert!(
+        f.db.cleanup_execution(&c.id, active, "active-cleanup")
+            .await
+            .is_err()
+    );
+    assert!(workspace.is_dir());
+    let accept = AcceptanceCommand {
+        revision: d.revision,
+        execution_id: d.execution_id,
+        goal_hash: d.goal_hash,
+        candidate_digest: d.candidate_digest,
+        decision: AcceptanceDecision::Accept,
+        reason: None,
+    };
+    assert_eq!(
+        f.db.decide_candidate(&c.task_id, accept, "accept-cleanup")
+            .await
+            .unwrap()
+            .status,
+        TaskStatus::Completed
+    );
+    let rev = revision(c.id.clone()).await;
+    let artifact_id = &d.evidence[0].artifact_id;
+    let artifact = f.db.acceptance_artifact(artifact_id).await.unwrap();
+    // A local operator may create ordinary mode-0644 files inside the private
+    // manager worktree. Cleanup must ask before discarding real unsaved bytes.
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    std::fs::DirBuilder::new()
+        .mode(0o755)
+        .create(workspace.join("src/operator-dir"))
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(workspace.join("src/operator-dir/new"))
+        .unwrap()
+        .write_all(b"unsaved operator changes")
+        .unwrap();
+    let preview =
+        f.db.cleanup_execution(
+            &c.id,
+            CleanupCommand {
+                revision: rev,
+                confirm_dirty: false,
+            },
+            "preview-cleanup",
+        )
+        .await
+        .unwrap();
+    assert!(!preview.cleaned);
+    assert_eq!(
+        preview.dirty_repository_ids,
+        vec![c.repositories[0].repository_id.clone()]
+    );
+    assert!(workspace.join("src/operator-dir/new").exists());
+    assert!(
+        f.db.cleanup_execution(
+            &c.id,
+            CleanupCommand {
+                revision: rev - 1,
+                confirm_dirty: true
+            },
+            "stale-cleanup"
+        )
+        .await
+        .is_err()
+    );
+    let cmd = CleanupCommand {
+        revision: rev,
+        confirm_dirty: true,
+    };
+    let first =
+        f.db.cleanup_execution(&c.id, cmd.clone(), "confirm-cleanup")
+            .await
+            .unwrap();
+    assert!(first.cleaned);
+    assert_eq!(
+        first.removed_repository_ids,
+        vec![c.repositories[0].repository_id.clone()]
+    );
+    assert_eq!(first.revision, rev + 1);
+    assert_eq!(
+        f.db.cleanup_execution(&c.id, cmd, "confirm-cleanup")
+            .await
+            .unwrap()
+            .revision,
+        first.revision
+    );
+    assert!(!workspace.exists());
+    assert!(
+        std::path::Path::new(&c.repositories[0].canonical_path)
+            .join("src/file")
+            .exists()
+    );
+    assert_eq!(
+        f.db.acceptance_artifact(artifact_id).await.unwrap(),
+        artifact
+    );
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM execution_repositories WHERE provisioning_status='REMOVED'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM manual_acceptances WHERE decision='accept'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM executions WHERE status='COMPLETED'"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn diagnostics_retention_prunes_only_expired_unreferenced_owned_artifact_files() {
+    use atm_application::tasks::{AcceptanceCommand, AcceptanceDecision};
+    use std::os::unix::fs::{OpenOptionsExt, symlink};
+    let f = Fixture::new().await;
+    let (c, d) = manual_candidate_fixture(&f).await;
+    let artifact = d.evidence[0].artifact_id.clone();
+    let evidence = f.db.acceptance_artifact(&artifact).await.unwrap();
+    let dir = f.dir.path().join("artifacts").join(&c.id);
+    // Actual opaque names in manager-owned artifact directory; no generated artifact bytes are guessed.
+    let name = || format!("{}.json", atm_domain::Id::new());
+    let old = dir.join(name());
+    let recent = dir.join(name());
+    let linked = dir.join(name());
+    let symlink_path = dir.join(name());
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86400);
+    for (path, age) in [(&old, true), (&recent, false), (&linked, true)] {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        if age {
+            file.set_modified(old_time).unwrap();
+        }
+    }
+    let external = f.temp.path().join("external-diagnostic");
+    std::fs::hard_link(&linked, &external).unwrap();
+    symlink(&external, &symlink_path).unwrap();
+    let existing = dir.join(format!("{artifact}.json"));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&existing)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    assert_eq!(
+        f.db.prune_unreferenced_diagnostics(chrono::Utc::now())
+            .await
+            .unwrap(),
+        0,
+        "awaiting acceptance retains all files"
+    );
+    f.db.decide_candidate(
+        &c.task_id,
+        AcceptanceCommand {
+            revision: d.revision,
+            execution_id: d.execution_id,
+            goal_hash: d.goal_hash,
+            candidate_digest: d.candidate_digest,
+            decision: AcceptanceDecision::Accept,
+            reason: None,
+        },
+        "retention-accept",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        f.db.prune_unreferenced_diagnostics(chrono::Utc::now())
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(!old.exists());
+    assert!(recent.exists());
+    assert!(linked.exists());
+    assert!(external.exists());
+    assert!(symlink_path.is_symlink());
+    assert!(existing.exists());
+    assert_eq!(f.db.acceptance_artifact(&artifact).await.unwrap(), evidence);
+    assert_eq!(
+        f.db.prune_unreferenced_diagnostics(chrono::Utc::now())
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+async fn completed_cleanup_fixture(
+    f: &Fixture,
+) -> (atm_infrastructure::scheduler::Claim, i64, String) {
+    use atm_application::tasks::{AcceptanceCommand, AcceptanceDecision, TaskStatus};
+    let (c, d) = manual_candidate_fixture(f).await;
+    let artifact = d.evidence[0].artifact_id.clone();
+    assert_eq!(
+        f.db.decide_candidate(
+            &c.task_id,
+            AcceptanceCommand {
+                revision: d.revision,
+                execution_id: d.execution_id,
+                goal_hash: d.goal_hash,
+                candidate_digest: d.candidate_digest,
+                decision: AcceptanceDecision::Accept,
+                reason: None
+            },
+            "cleanup-fixture-accept"
+        )
+        .await
+        .unwrap()
+        .status,
+        TaskStatus::Completed
+    );
+    let revision = sqlx::query_scalar::<_, i64>("SELECT revision FROM executions WHERE id=?")
+        .bind(&c.id)
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    (c, revision, artifact)
+}
+#[tokio::test]
+async fn cleanup_never_follows_replaced_workspace_or_unrecognized_run_entry() {
+    use atm_application::tasks::CleanupCommand;
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new().await;
+    let (c, revision, artifact) = completed_cleanup_fixture(&f).await;
+    let p = &c.repositories[0].workspace_path;
+    let parent = p.parent().unwrap();
+    let outside = f.temp.path().join("outside-cleanup");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("preserve"), b"external").unwrap();
+    let parked = f.temp.path().join("parked-worktree");
+    std::fs::rename(p, &parked).unwrap();
+    symlink(&outside, p).unwrap();
+    let cmd = CleanupCommand {
+        revision,
+        confirm_dirty: true,
+    };
+    assert!(
+        f.db.cleanup_execution(&c.id, cmd.clone(), "replacement")
+            .await
+            .is_err()
+    );
+    assert!(outside.join("preserve").exists());
+    assert!(parked.exists());
+    std::fs::remove_file(p).unwrap();
+    std::fs::rename(&parked, p).unwrap();
+    let tomb = parent.parent().unwrap().join(format!(".cleanup-{}", c.id));
+    std::fs::create_dir(&tomb).unwrap();
+    assert!(
+        f.db.cleanup_execution(&c.id, cmd.clone(), "unknown-tomb")
+            .await
+            .is_err()
+    );
+    assert!(tomb.exists());
+    assert!(p.exists());
+    assert_eq!(
+        count(&f.db, "SELECT count(*) FROM workspace_cleanup_intents").await,
+        0
+    );
+    std::fs::remove_dir(&tomb).unwrap();
+    let unknown = parent.join("unknown-dir");
+    std::fs::create_dir(&unknown).unwrap();
+    assert!(
+        f.db.cleanup_execution(&c.id, cmd.clone(), "unknown")
+            .await
+            .is_err()
+    );
+    assert!(unknown.exists());
+    assert!(p.exists());
+    std::fs::remove_dir(&unknown).unwrap();
+    let link = p.join("src/external");
+    symlink(&outside, &link).unwrap();
+    assert!(
+        f.db.cleanup_execution(&c.id, cmd.clone(), "symlink")
+            .await
+            .is_err()
+    );
+    assert!(link.is_symlink());
+    assert!(outside.join("preserve").exists());
+    assert_eq!(
+        count(&f.db, "SELECT count(*) FROM workspace_cleanup_intents").await,
+        0
+    );
+    std::fs::remove_file(&link).unwrap();
+    assert!(
+        f.db.cleanup_execution(&c.id, cmd, "valid")
+            .await
+            .unwrap()
+            .cleaned
+    );
+    assert!(f.db.acceptance_artifact(&artifact).await.is_ok());
+    assert!(outside.join("preserve").exists());
+}
+
+#[tokio::test]
+async fn cleanup_recovers_durable_intent_after_detach_or_removal() {
+    use atm_application::{definitions::canonical_hash, tasks::CleanupCommand};
+    use std::os::unix::fs::MetadataExt;
+    for already_removed in [false, true] {
+        let f = Fixture::new().await;
+        let (c, revision, artifact) = completed_cleanup_fixture(&f).await;
+        let root = c.repositories[0].workspace_path.parent().unwrap();
+        let tomb = root.parent().unwrap().join(format!(".cleanup-{}", c.id));
+        let m = std::fs::symlink_metadata(root).unwrap();
+        let root_key = format!("{}:{}", m.dev(), m.ino());
+        let cmd = CleanupCommand {
+            revision,
+            confirm_dirty: false,
+        };
+        // Test-only crash boundary: durable exact intent, real filesystem rename,
+        // and optionally finished removal before the final SQLite transaction.
+        sqlx::query("INSERT INTO workspace_cleanup_intents(execution_id,execution_revision,request_hash,root_key,dirty_repositories_json,status,created_at) VALUES(?,?,?,?,'[]','PENDING','2026-01-01T00:00:00Z')").bind(&c.id).bind(revision).bind(canonical_hash(&cmd).unwrap()).bind(root_key).execute(f.db.pool()).await.unwrap();
+        std::fs::rename(root, &tomb).unwrap();
+        if already_removed {
+            std::fs::remove_dir_all(&tomb).unwrap();
+        }
+        let result =
+            f.db.cleanup_execution(&c.id, cmd, "resume-cleanup")
+                .await
+                .unwrap();
+        assert!(result.cleaned);
+        assert!(!root.exists());
+        assert!(!tomb.exists());
+        assert_eq!(result.revision, revision + 1);
+        assert_eq!(
+            count(
+                &f.db,
+                "SELECT count(*) FROM workspace_cleanup_intents WHERE status='REMOVED'"
+            )
+            .await,
+            1
+        );
+        assert!(f.db.acceptance_artifact(&artifact).await.is_ok());
+    }
+}

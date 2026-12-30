@@ -276,3 +276,19 @@ pub struct ReconcileDetail {
     pub stopped_confirmed: bool,
     pub blockers: Vec<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CleanupCommand {
+    pub revision: i64,
+    pub confirm_dirty: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupDetail {
+    pub execution_id: String,
+    pub revision: i64,
+    pub cleaned: bool,
+    pub dirty_repository_ids: Vec<String>,
+    pub removed_repository_ids: Vec<String>,
+}

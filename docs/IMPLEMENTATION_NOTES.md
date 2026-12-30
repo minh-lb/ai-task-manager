@@ -239,3 +239,36 @@ synthetic repair only for the exact approved Developer, durable FIXING
 intent, current bounded round and attempt 1. Launch/process/stop proof
 remains mandatory; runtime repair can no longer be rejected by the old
 Agent-only reservation trigger.
+
+### M6.4 — explicit retained workspace cleanup and diagnostic retention
+
+`POST /executions/{id}/cleanup` is an authenticated, CSRF/idempotency- and
+execution-revision-fenced operator command. Only a known-stopped terminal
+execution with no unsettled step/container or retained repository lock is
+eligible. The server derives every workspace from the immutable approved
+snapshot and verifies exact worktree and private bare-Git identities; paths
+are never supplied by the caller. Clean-up inspection compares the raw tree
+(including ignored/untracked files, modes and empty directories) with the
+immutable provisioning baseline. A dirty tree returns `cleaned=false` and
+its repository IDs unless `confirmDirty=true` is explicitly submitted with
+the current revision. Ordinary owner-created files inside the private root
+are inspected only by this trusted cleanup path; the agent/check/candidate
+private-file constraints are unchanged. Links, foreign ownership, replaced
+paths, special files, unsupported metadata and device crossings fail closed.
+
+Migration 0020 persists a create-only cleanup intent before the exact root is
+atomically detached under its own manager workspace parent. Resume after a
+crash uses the same revision, request and recorded root identity; partial
+removal cannot target the original source or another execution. A final
+transaction marks the retained workspace rows REMOVED, updates the execution
+revision and records audit/event and idempotency result. No Git checkout,
+commit, reset, push or merge occurs; evidence, artifact and execution history
+remain intact. A terminal run without a complete recorded owned workspace
+or an uncertain partial provisioning path is not destructively cleaned.
+
+One daily manager sweep applies the configured retention window (default 30
+days) only to unreferenced, aged, owner-private opaque artifact diagnostic
+files of known-stopped terminal executions without live jobs or locks. Any
+artifact row (even if no evidence row references it), actual check outputs,
+logs, evidence and unknown/link/foreign entries are preserved. No arbitrary
+filesystem path or caller-controlled retention timestamp is exposed by HTTP.

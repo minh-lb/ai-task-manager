@@ -659,6 +659,7 @@ impl Database {
         let db = self.clone();
         let handle = tokio::spawn(async move {
             let mut workers = JoinSet::new();
+            let mut last_retention: Option<Instant> = None;
             loop {
                 while let Some(done) = workers.try_join_next() {
                     if !matches!(done, Ok(Ok(_))) {
@@ -669,6 +670,12 @@ impl Database {
                 }
                 if *rx.borrow() {
                     break;
+                }
+                if last_retention.is_none_or(|t| t.elapsed() >= Duration::from_secs(86400)) {
+                    last_retention = Some(Instant::now());
+                    if db.prune_unreferenced_diagnostics(Utc::now()).await.is_err() {
+                        eprintln!("Diagnostic retention unavailable; existing files retained.");
+                    }
                 }
                 match db.claim_ready_repair().await {
                     Ok(Some((claim, step))) => {
