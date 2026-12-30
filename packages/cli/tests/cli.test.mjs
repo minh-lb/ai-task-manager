@@ -146,3 +146,40 @@ test('package smoke uses a private short fixture when canonical temp base cannot
   assert.equal(statSync(fixtureRoot).mode&0o777,0o700);
   assert.deepEqual((await import('node:fs')).readdirSync(long),[]);
 });
+
+test('Node preflight and doctor reject writable executables before executing the version probe',async t=>{
+  const {checkedNodeExecutable,doctor}=await import('../lib/cli.mjs');
+  const root=fixture(t),node=join(root,'fixture-node'),marker=join(root,'version-probe');
+  writeFileSync(node,`#!/bin/sh\nprintf 'called' > '${marker}'\nprintf 'v24.24.0\\n'\n`,{mode:0o700});
+  for(const mode of [0o770,0o707]){
+    chmodSync(node,mode);
+    assert.throws(()=>checkedNodeExecutable(node,root),/group or world writable/i);
+    const info=doctor(root,node).find(c=>c.name==='node');
+    assert.equal(info.status,'missing');
+    assert.match(info.detail,/group or world writable/i);
+    assert.throws(()=>statSync(marker),{code:'ENOENT'});
+  }
+  chmodSync(node,0o700);
+  assert.equal(checkedNodeExecutable(node,root),node);
+  assert.equal(readFileSync(marker,'utf8'),'called');
+  assert.equal(doctor(root,node).find(c=>c.name==='node').status,'ok');
+});
+test('CI stages only the exact trusted tool-cache Node, retaining bytes and original permissions',async t=>{
+  const {prepareTrustedSmokeNode}=await import('../../../scripts/prepare-native-smoke-node.mjs');
+  const root=mkdtempSync(join(tmpdir(),'atm-node-cache-'));t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const cache=join(root,'cache'),runnerTemp=join(root,'runner-temp');
+  mkdirSync(runnerTemp,{mode:0o700});
+  const source=join(cache,'node','24.24.0',process.arch,'bin','node');
+  mkdirSync(dirname(source),{recursive:true});
+  writeFileSync(source,"#!/bin/sh\nprintf 'v24.24.0\\n'\n",{mode:0o700});
+  chmodSync(source,0o777);
+  const result=prepareTrustedSmokeNode({source,toolCache:cache,runnerTemp});
+  assert.equal(result.copied,true);assert.equal(result.originalMode,'777');assert.equal(result.stagedMode,'700');
+  assert.equal(statSync(source).mode&0o777,0o777);
+  assert.equal(readFileSync(result.executable,'utf8'),readFileSync(source,'utf8'));
+  assert.equal(statSync(dirname(result.executable)).mode&0o777,0o700);
+  assert.throws(()=>prepareTrustedSmokeNode({source:result.executable,toolCache:cache,runnerTemp}),/tool cache/i);
+  chmodSync(source,0o755);
+  const safe=prepareTrustedSmokeNode({source,toolCache:cache,runnerTemp});
+  assert.equal(safe.copied,false);assert.equal(safe.executable,source);
+});

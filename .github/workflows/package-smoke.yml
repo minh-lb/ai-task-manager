@@ -20,6 +20,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24.24.0'
+      - name: Prepare trusted pinned Node executable
+        run: node scripts/prepare-native-smoke-node.mjs
       - name: Verify native and CLI control contracts
         run: |
           rustup toolchain install 1.101.0 --profile minimal --component clippy,rustfmt

@@ -99,11 +99,20 @@ export async function controlRequest(dataDir,action,expectedToken){
 }
 function entryExists(p){try{fs.lstatSync(p);return true;}catch(e){if(e.code==='ENOENT')return false;throw e;}}
 function gitVersion(){const r=spawnSync('git',['--version'],{encoding:'utf8',timeout:5000,env:{PATH:process.env.PATH??''},maxBuffer:4096});const m=r.stdout?.match(/\b(\d+)\.(\d+)\.(\d+)/);if(r.status!==0||!m||+m[1]<2||(+m[1]===2&&+m[2]<43))throw new Error('Git 2.43+ is required');return m[0];}
+// Match the Rust RuntimeBundle::open executable boundary. Never repair an
+// operator's Node installation implicitly; report an actionable prerequisite.
+export function checkedNodeExecutable(executable=process.execPath,cwd){
+  const canonical=fs.realpathSync(executable),stat=fs.lstatSync(canonical);
+  if(!stat.isFile()||!(stat.mode&0o111)||(stat.mode&0o022)!==0)throw new Error('Node executable must be an ordinary executable not group or world writable; install Node 24.24.0 from a trusted distribution or secure your owned installation');
+  const result=spawnSync(canonical,['--version'],{cwd,env:{},encoding:'utf8',stdio:['ignore','pipe','ignore'],timeout:5000,maxBuffer:32});
+  if(result.status!==0||result.stdout!==`v${NODE}\n`)throw new Error(`Node ${NODE} version probe failed in a cleared environment; check your trusted Node installation`);
+  return canonical;
+}
 function requirePlatform(){if(!['linux','darwin'].includes(process.platform)||!['x64','arm64'].includes(process.arch))throw new Error('Unsupported platform: Linux/macOS x64 or arm64 only');}
-export function doctor(root){
+export function doctor(root,nodeExecutable=process.execPath){
   const checks=[];const record=(name,fn)=>{try{checks.push({name,status:'ok',detail:fn()});}catch(e){checks.push({name,status:'missing',detail:e.message});}};
   record('platform',()=>{requirePlatform();return `${process.platform}/${process.arch}`;});
-  record('node',()=>{if(process.versions.node!==NODE)throw new Error(`Node ${NODE} required, detected ${process.versions.node}`);return NODE;});
+  record('node',()=>{if(process.versions.node!==NODE)throw new Error(`Node ${NODE} required, detected ${process.versions.node}`);checkedNodeExecutable(nodeExecutable,fs.realpathSync(root));return NODE;});
   record('git',gitVersion);record('package and Pi',()=>{const m=verifyManifest(root);return `${m.version}; Pi ${m.pi}`;});
   if(process.platform==='linux'){
     const cfg=fs.mkdtempSync(path.join(os.tmpdir(),'atm-doctor-'));
@@ -138,5 +147,5 @@ export async function main(root,args){
   }
   gitVersion();
   if(options.command==='skill')return runForeground(bin,['--data-dir',data,...options.skillArgs]);
-  return runForeground(bin,['--data-dir',data,'--web-dir',path.join(canonical,'web'),'--port',String(options.port),'--pi-runtime',canonical,'--pi-node',fs.realpathSync(process.execPath)]);
+  return runForeground(bin,['--data-dir',data,'--web-dir',path.join(canonical,'web'),'--port',String(options.port),'--pi-runtime',canonical,'--pi-node',checkedNodeExecutable(process.execPath,canonical)]);
 }
