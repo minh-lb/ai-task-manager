@@ -99,9 +99,20 @@ test("Real Projects, Repository, General, Provider, Agent and Workflow operation
 
     await page.getByRole("link",{name:"Settings",exact:true}).click();
     await page.getByLabel("Execution concurrency").fill("4");
+    await page.getByLabel("Theme",{exact:true}).selectOption("light");
     await page.getByRole("button",{name:"Save general settings",exact:true}).click();
     await page.getByRole("status").filter({hasText:"Settings saved"}).waitFor();
     assert.equal((await get("/settings")).settings.concurrency,4);
+    await page.waitForFunction(()=>document.documentElement.dataset.theme==="light");
+    await page.getByLabel("Language",{exact:true}).selectOption("vi");
+    await page.getByRole("button",{name:"Save general settings",exact:true}).click();
+    await page.getByRole("heading",{name:"Cài đặt",exact:true}).waitFor();
+    assert.equal((await get("/settings")).settings.locale,"vi");
+    await page.waitForFunction(()=>document.documentElement.lang==="vi");
+    await page.getByLabel("Ngôn ngữ",{exact:true}).selectOption("en");
+    await page.getByRole("button",{name:"Lưu cài đặt chung",exact:true}).click();
+    await page.getByRole("heading",{name:"Settings",exact:true}).waitFor();
+    await page.waitForFunction(()=>document.documentElement.lang==="en");
 
     await page.getByRole("button",{name:"Add provider",exact:true}).click();
     await page.getByLabel("Provider name").fill("Catalog provider");

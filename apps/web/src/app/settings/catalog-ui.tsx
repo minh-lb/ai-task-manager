@@ -73,7 +73,8 @@ export function useAction(onSaved:()=>void) {
       idempotency.current=null;
       onSaved();
     } catch(error) {
-      setError(t(sensitive ? "Credential operation failed. Check the saved configuration and try again." : errorText(error)));
+      const message=t(sensitive ? "Credential operation failed. Check the saved configuration and try again." : errorText(error));
+      setError(sensitive&&error instanceof ApiError?message+" (HTTP "+error.status+")":message);
     } finally { locked.current=false;setBusy(false); }
   }
   function create<T>(path:string, body:unknown):Promise<T> {
@@ -130,12 +131,12 @@ export async function getVersions<T>(path:string, signal?:AbortSignal):Promise<T
 export function VersionHistory({path}:{path:string}){
   const t=useCatalogText();
   const [open,setOpen]=useState(false),[epoch,refresh]=useState(0);
-  const history=useRead<{id:string; version:number;contentHash:string;createdAt:string}[]>(open?path+"?limit=100":"",epoch,getVersions);
+  const history=useRead<{id:string;version:number;contentHash:string;createdAt:string;config:unknown}[]>(open?path+"?limit=100":"",epoch,getVersions);
   return <div className={s.details}>
     <button type="button" aria-expanded={open} onClick={()=>setOpen(old=>!old)}>{t(open?"Hide version history":"View version history")}</button>
     {open&&<>
       <ReadStatus {...history} onRetry={()=>refresh(n=>n+1)}/>
-      {history.data&&<ol>{history.data.map(v=><li key={v.id}>{t('Version')} {v.version} · {v.createdAt}<div className={s.muted}><code>{v.id}</code><br/><code>{v.contentHash}</code></div></li>)}</ol>}
+      {history.data&&<ol>{history.data.map(v=><li key={v.id}>{t('Version')} {v.version} · {v.createdAt}<div className={s.muted}><code>{v.id}</code><br/><code>{v.contentHash}</code></div><details><summary>{t("Configuration")}</summary><pre className={s.pre}>{JSON.stringify(v.config,null,2)}</pre></details></li>)}</ol>}
     </>}
   </div>;
 }
