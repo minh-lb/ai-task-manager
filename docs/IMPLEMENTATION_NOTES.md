@@ -233,3 +233,9 @@ criteria change is permitted.
 Reducing the global fix-round budget atomically retires newly exhausted
 waiting repair intents with their locks and history retained, so they cannot
 starve an eligible repair or report a misleading slot wait.
+
+Migration 0019 preserves all supervised runtime fences and permits the
+synthetic repair only for the exact approved Developer, durable FIXING
+intent, current bounded round and attempt 1. Launch/process/stop proof
+remains mandatory; runtime repair can no longer be rejected by the old
+Agent-only reservation trigger.
