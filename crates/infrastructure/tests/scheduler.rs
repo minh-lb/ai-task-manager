@@ -833,6 +833,25 @@ async fn broker_fixture(
     policy: &str,
     prefix: &str,
 ) -> (atm_infrastructure::scheduler::Claim, String) {
+    broker_fixture_options(f, repo_index, policy, prefix, false).await
+}
+async fn broker_fixture_options(
+    f: &Fixture,
+    repo_index: usize,
+    policy: &str,
+    prefix: &str,
+    repair: bool,
+) -> (atm_infrastructure::scheduler::Claim, String) {
+    broker_fixture_policy(f, repo_index, policy, prefix, repair, false).await
+}
+async fn broker_fixture_policy(
+    f: &Fixture,
+    repo_index: usize,
+    policy: &str,
+    prefix: &str,
+    repair: bool,
+    retry: bool,
+) -> (atm_infrastructure::scheduler::Claim, String) {
     let source = f.temp.path().join(format!("repo{repo_index}"));
     std::fs::create_dir(source.join("src")).unwrap();
     std::fs::create_dir(source.join("src2")).unwrap();
@@ -862,6 +881,57 @@ async fn broker_fixture(
         .unwrap()
         .latest_version
         .id;
+    let execution = if repair || retry {
+        use atm_application::definitions::{
+            OnFail, RetryPolicy, StepKind, WorkflowSpec, WorkflowStep,
+        };
+        let w =
+            f.db.create_workflow(
+                WorkflowSpec {
+                    name: "Repair acceptance".into(),
+                    steps: vec![
+                        WorkflowStep {
+                            id: "agent".into(),
+                            name: "Agent".into(),
+                            kind: StepKind::Agent,
+                            agent_version_id: Some(agent.clone()),
+                            check_ids: vec![],
+                            depends_on: vec![],
+                            required: true,
+                            timeout_seconds: 60,
+                            on_fail: if retry { OnFail::Retry } else { OnFail::Fail },
+                        },
+                        WorkflowStep {
+                            id: "verify_goal".into(),
+                            name: "Verify".into(),
+                            kind: StepKind::VerifyGoal,
+                            agent_version_id: None,
+                            check_ids: vec![],
+                            depends_on: vec!["agent".into()],
+                            required: true,
+                            timeout_seconds: 60,
+                            on_fail: if repair { OnFail::Fix } else { OnFail::Fail },
+                        },
+                    ],
+                    retry_policy: RetryPolicy {
+                        max_transient_retries: i64::from(retry),
+                        max_fix_rounds: i64::from(repair),
+                    },
+                    manual_acceptance: true,
+                    repair_agent_version_id: repair.then(|| agent.clone()),
+                },
+                "repair-workflow",
+            )
+            .await
+            .unwrap();
+        ExecutionSelection::Workflow {
+            workflow_version_id: w.latest_version.id,
+        }
+    } else {
+        ExecutionSelection::SingleAgent {
+            agent_version_id: agent.clone(),
+        }
+    };
     let title = format!("broker-task-{repo_index}");
     let t =
         f.db.create_task(
@@ -870,9 +940,7 @@ async fn broker_fixture(
                 instructions: "Fixture".into(),
                 project_id: f.project.clone(),
                 repository_ids: vec![f.repos[repo_index].clone()],
-                execution: ExecutionSelection::SingleAgent {
-                    agent_version_id: agent.clone(),
-                },
+                execution,
                 priority: Priority::High,
                 start_mode: StartMode::Auto,
             },
@@ -1209,6 +1277,16 @@ async fn approved_check_claim_with_options(
     final_only: Option<&str>,
     manual: bool,
 ) -> (atm_infrastructure::scheduler::Claim, String, String) {
+    approved_check_claim_with_repair(f, script, timeout, final_only, manual, false).await
+}
+async fn approved_check_claim_with_repair(
+    f: &Fixture,
+    script: &str,
+    timeout: i64,
+    final_only: Option<&str>,
+    manual: bool,
+    repair: bool,
+) -> (atm_infrastructure::scheduler::Claim, String, String) {
     use atm_application::{
         catalog::{CheckInput, PatchRepository},
         definitions::{OnFail, RetryPolicy, StepKind, WorkflowSpec, WorkflowStep},
@@ -1271,7 +1349,7 @@ async fn approved_check_claim_with_options(
                         depends_on: vec![],
                         required: true,
                         timeout_seconds: timeout,
-                        on_fail: OnFail::Fail,
+                        on_fail: if repair { OnFail::Fix } else { OnFail::Fail },
                     },
                     WorkflowStep {
                         id: "verify".into(),
@@ -1282,15 +1360,15 @@ async fn approved_check_claim_with_options(
                         depends_on: vec!["check".into()],
                         required: true,
                         timeout_seconds: 60,
-                        on_fail: OnFail::Fail,
+                        on_fail: if repair { OnFail::Fix } else { OnFail::Fail },
                     },
                 ],
                 retry_policy: RetryPolicy {
                     max_transient_retries: 0,
-                    max_fix_rounds: 0,
+                    max_fix_rounds: i64::from(repair),
                 },
                 manual_acceptance: manual,
-                repair_agent_version_id: None,
+                repair_agent_version_id: repair.then(|| f.agent.clone()),
             },
             "check-workflow",
         )
@@ -4278,4 +4356,460 @@ async fn docker_production_reconcile_only_exact_owned_container() {
             if owned { 0 } else { 2 }
         );
     }
+}
+
+async fn configure_repair_rpc_fixture(f: &Fixture) {
+    configure_repair_rpc_fixture_mode(f, false).await
+}
+async fn configure_repair_rpc_fixture_mode(f: &Fixture, inert: bool) {
+    use atm_application::settings::CredentialInput;
+    use std::os::unix::fs::PermissionsExt;
+    let runtime = f.temp.path().join("repair-test-runtime");
+    let pkg = runtime.join("node_modules/@earendil-works/pi-coding-agent");
+    std::fs::create_dir_all(pkg.join("dist/bundle")).unwrap();
+    std::fs::write(pkg.join("package.json"),r#"{"name":"@earendil-works/pi-coding-agent","version":"1.12.0","bin":{"pi":"dist/bundle/cli.js"}}"#).unwrap();
+    std::fs::write(pkg.join("dist/bundle/cli.js"), "// protocol fixture").unwrap();
+    std::fs::write(runtime.join("bridge.ts"), "// protocol fixture").unwrap();
+    let answer = "Fixture response, not provider inference.";
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then printf 'v24.24.0\n'; exit 0; fi
+n=0
+while IFS= read -r line; do
+    n=$((n+1))
+    case "$n:$line" in
+        1:*'"id":"atm-1"'*'"type":"get_state"'*)
+            printf '%s\n' '{{"type":"response","id":"atm-1","command":"get_state","success":true,"data":{{"model":{{"provider":"openai","id":"gpt-5.2"}},"isStreaming":false,"isCompacting":false,"pendingMessageCount":0}}}}';;
+        2:*'"id":"atm-2"'*'"type":"prompt"'*)
+            printf '%s\n' '{{"type":"response","id":"atm-2","command":"prompt","success":true,"data":{{"disposition":"started"}}}}' '{{"type":"message_end","message":{{"role":"assistant","stopReason":"stop"}}}}' '{{"type":"agent_settled","aborted":false}}';;
+        3:*'"id":"atm-3"'*'"type":"get_state"'*)
+            printf '%s\n' '{{"type":"response","id":"atm-3","command":"get_state","success":true,"data":{{"model":{{"provider":"openai","id":"gpt-5.2"}},"isStreaming":false,"isCompacting":false,"pendingMessageCount":0}}}}';;
+        4:*'"id":"atm-4"'*'"type":"get_last_assistant_text"'*)
+            printf '%s\n' '{{"type":"response","id":"atm-4","command":"get_last_assistant_text","success":true,"data":{{"text":{}}}}}';;
+        *) exit 3;;
+    esac
+done
+"#,
+        serde_json::to_string(&answer).unwrap()
+    );
+
+    let script = if inert {
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then printf 'v24.24.0\n'; else IFS= read -r line; exit 42; fi
+"#
+        .to_owned()
+    } else {
+        script
+    };
+    let node = runtime.join("node");
+    std::fs::write(&node, script).unwrap();
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+    f.db.configure_pi_runtime(&node, &runtime).await.unwrap();
+    let provider: (String, i64) = sqlx::query_as("SELECT id,revision FROM providers LIMIT 1")
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    f.db.set_provider_credential(
+        &provider.0,
+        CredentialInput {
+            revision: provider.1,
+            credential: "repair-fixture-not-real-key".into(),
+        },
+    )
+    .await
+    .unwrap();
+}
+#[tokio::test]
+async fn repair_unknown_failure_does_not_spend_budget() {
+    // This locally succeeds by failing closed when Docker is unavailable. In
+    // native Docker the known nonzero failure has an actual repair proof instead.
+    if std::env::var("ATM_TEST_DOCKER").as_deref() == Ok("1") {
+        return;
+    }
+    use atm_infrastructure::{step_runtime::AgentStepResult, workflow::StepAdvance};
+    let f = Fixture::new().await;
+    let (c, _, _) = approved_check_claim_with_repair(&f, "exit 7", 30, None, true, true).await;
+    assert_eq!(
+        f.db.provision_claim(&c.id, &c.claim_token).await.unwrap(),
+        atm_infrastructure::workspace::ProvisionOutcome::Ready
+    );
+    f.db.initialize_workflow(&c.id, &c.claim_token)
+        .await
+        .unwrap();
+    let StepAdvance::Started(check) = f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap()
+    else {
+        panic!("check")
+    };
+    assert_eq!(
+        f.db.run_check_step(&c.id, &c.claim_token, &check.id)
+            .await
+            .unwrap(),
+        AgentStepResult::Failed
+    );
+    assert!(
+        f.db.begin_corrective_repair(&c.id, &c.claim_token, &check.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        count(&f.db, "SELECT count(*) FROM executions WHERE fix_rounds>0").await,
+        0
+    );
+}
+#[tokio::test]
+async fn docker_production_repair_scoped_agent_and_full_reverification() {
+    if std::env::var("ATM_TEST_DOCKER").as_deref() != Ok("1") {
+        return;
+    }
+    use atm_infrastructure::{
+        broker::WriteExpectation, coordinator::ExecutionOutcome, step_runtime::AgentStepResult,
+        workflow::StepAdvance,
+    };
+    let f = Fixture::new().await;
+    let (c, _, _) =
+        approved_check_claim_with_repair(&f, "test -f repaired", 60, None, true, true).await;
+    configure_repair_rpc_fixture(&f).await;
+    assert_eq!(
+        f.db.provision_claim(&c.id, &c.claim_token).await.unwrap(),
+        atm_infrastructure::workspace::ProvisionOutcome::Ready
+    );
+    f.db.initialize_workflow(&c.id, &c.claim_token)
+        .await
+        .unwrap();
+    let StepAdvance::Started(check) = f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap()
+    else {
+        panic!("check")
+    };
+    assert_eq!(
+        f.db.run_check_step(&c.id, &c.claim_token, &check.id)
+            .await
+            .unwrap(),
+        AgentStepResult::Failed
+    );
+    let repair =
+        f.db.begin_corrective_repair(&c.id, &c.claim_token, &check.id)
+            .await
+            .unwrap()
+            .expect("exact stopped nonzero");
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM executions WHERE status='FIXING' AND fix_rounds=1"
+        )
+        .await,
+        1
+    );
+    assert!(
+        f.db.begin_corrective_repair(&c.id, &c.claim_token, &check.id)
+            .await
+            .is_err()
+    );
+    let tool =
+        f.db.open_tool_broker(&c.id, &c.claim_token, &repair)
+            .await
+            .unwrap();
+    assert!(
+        tool.write(
+            &f.repos[0],
+            "src2/outside",
+            b"x".to_vec(),
+            WriteExpectation::Absent
+        )
+        .await
+        .is_err()
+    );
+    // Test fixture performs the actual typed scoped write. The synthetic RPC
+    // process still must acquire real bridge authority, finish and stop.
+    tool.write(
+        &f.repos[0],
+        "src/repaired",
+        b"actual scoped fixture change".to_vec(),
+        WriteExpectation::Absent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        f.db.run_agent_step(&c.id, &c.claim_token, &repair)
+            .await
+            .unwrap(),
+        AgentStepResult::Passed
+    );
+    f.db.finish_corrective_repair(&c.id, &c.claim_token, &repair)
+        .await
+        .unwrap();
+    assert!(tool.read(&f.repos[0], "src/repaired").await.is_err());
+    let StepAdvance::Started(new_check) =
+        f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap()
+    else {
+        panic!("fresh check")
+    };
+    assert_ne!(new_check.id, check.id);
+    assert_eq!(
+        f.db.run_check_step(&c.id, &c.claim_token, &new_check.id)
+            .await
+            .unwrap(),
+        AgentStepResult::Passed
+    );
+    let StepAdvance::Started(verify) = f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap()
+    else {
+        panic!("verify")
+    };
+    assert!(
+        f.db.run_candidate_checks(&c.id, &c.claim_token, &verify.id, 60)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        f.db.publish_verified_candidate(&c.id, &c.claim_token, &verify.id)
+            .await
+            .unwrap(),
+        ExecutionOutcome::AwaitingAcceptance
+    );
+    assert_eq!(count(&f.db,"SELECT count(*) FROM sandbox_jobs WHERE status='FINISHED' AND exit_code=0 AND stopped_confirmed=1").await,2);
+    assert_eq!(count(&f.db,"SELECT count(*) FROM sandbox_jobs WHERE status='FINISHED' AND exit_code!=0 AND stopped_confirmed=1").await,1);
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+}
+
+#[tokio::test]
+async fn rejected_candidate_repair_waits_for_prior_worker_and_capacity_then_claims_once() {
+    use atm_application::tasks::{AcceptanceCommand, AcceptanceDecision, TaskStatus};
+    use atm_infrastructure::{coordinator::ExecutionOutcome, workflow::StepAdvance};
+    let f = Fixture::new().await;
+    let (c, agent) = broker_fixture_options(&f, 0, DEVELOPER_POLICY, "src", true).await;
+    sqlx::query("UPDATE step_runs SET status='PASSED' WHERE id=?")
+        .bind(&agent)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    let verify = atm_domain::Id::new().to_string();
+    sqlx::query("INSERT INTO step_runs(id,execution_id,step_id,attempt,kind,status) VALUES(?,?,'verify_goal',1,'verify_goal','PENDING')").bind(&verify).bind(&c.id).execute(f.db.pool()).await.unwrap();
+    let StepAdvance::Started(start) = f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap()
+    else {
+        panic!("verify")
+    };
+    assert_eq!(start.id, verify);
+    assert!(
+        f.db.run_candidate_checks(&c.id, &c.claim_token, &verify, 30)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        f.db.publish_verified_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .unwrap(),
+        ExecutionOutcome::AwaitingAcceptance
+    );
+    let d = f.db.get_acceptance(&c.task_id).await.unwrap();
+    let cmd = AcceptanceCommand {
+        revision: d.revision,
+        execution_id: d.execution_id,
+        goal_hash: d.goal_hash,
+        candidate_digest: d.candidate_digest,
+        decision: AcceptanceDecision::Reject,
+        reason: Some("Repair approved result".into()),
+    };
+    let rejected =
+        f.db.decide_candidate(&c.task_id, cmd, "reject-queue")
+            .await
+            .unwrap();
+    assert_eq!(rejected.status, TaskStatus::Blocked);
+    assert_eq!(rejected.blocked_reason.as_deref(), Some("WAITING_FOR_SLOT"));
+    assert!(
+        f.db.claim_pending_repair().await.unwrap().is_none(),
+        "must wait for previous coordinator drain"
+    );
+    // Trusted test-only simulation of the prior supervisor releasing the idle run.
+    sqlx::query("UPDATE executions SET coordinator_released=1 WHERE id=?")
+        .bind(&c.id)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    let (_other, _step) = broker_fixture(&f, 1, DEVELOPER_POLICY, "src").await;
+    // Set one active slot, occupied by unrelated execution. Existing idle lock stays held.
+    sqlx::query(
+        "UPDATE settings SET value_json=json_set(value_json,'$.concurrency',1) WHERE key='general'",
+    )
+    .execute(f.db.pool())
+    .await
+    .unwrap();
+    assert!(f.db.claim_pending_repair().await.unwrap().is_none());
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
+    sqlx::query(
+        "UPDATE settings SET value_json=json_set(value_json,'$.concurrency',2) WHERE key='general'",
+    )
+    .execute(f.db.pool())
+    .await
+    .unwrap();
+    let (a, b) = tokio::join!(f.db.claim_pending_repair(), f.db.claim_pending_repair());
+    let ((claim, repair), _) = match (a.unwrap(), b.unwrap()) {
+        (Some(a), None) => (a, ()),
+        (None, Some(b)) => (b, ()),
+        _ => panic!("exactly one repair claim"),
+    };
+    assert_eq!(claim.id, c.id);
+    assert_eq!(claim.claim_token, c.claim_token);
+    assert_eq!(count(&f.db,"SELECT count(*) FROM executions WHERE status='FIXING' AND fix_rounds=1 AND candidate_digest IS NULL AND coordinator_released=0").await,1);
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM manual_acceptances WHERE decision='reject'"
+        )
+        .await,
+        1
+    );
+    assert!(
+        f.db.open_tool_broker(&c.id, &c.claim_token, &repair)
+            .await
+            .is_ok()
+    );
+    assert!(f.db.claim_pending_repair().await.unwrap().is_none());
+}
+
+async fn stopped_preprompt_fixture(db: &Database, step: &str, baseline: i64) {
+    use atm_infrastructure::process_identity::RuntimeIdentity;
+    use std::os::unix::process::CommandExt;
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let identity = RuntimeIdentity::capture_owned(child.id() as i32).unwrap();
+    sqlx::query(
+        "UPDATE step_runs SET runtime_kind='pi',session_id=?,mutation_baseline=? WHERE id=?",
+    )
+    .bind(atm_domain::Id::new().to_string())
+    .bind(baseline)
+    .bind(step)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE step_runs SET launch_intent=1,stopped_confirmed=0 WHERE id=?")
+        .bind(step)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE step_runs SET runtime_identity_json=? WHERE id=?")
+        .bind(serde_json::to_string(&identity).unwrap())
+        .bind(step)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // Isolated test-only failure marker, actual owned group proof above.
+    sqlx::query("UPDATE step_runs SET status='FAILED',stopped_confirmed=1,failure_reason='PREPROMPT_TRANSPORT_TRANSIENT',finished_at='2026-01-01T00:00:00Z' WHERE id=?").bind(step).execute(db.pool()).await.unwrap();
+}
+#[tokio::test]
+async fn retry_proven_preprompt_is_bounded_fenced_and_waits() {
+    use atm_infrastructure::workflow::StepAdvance;
+    let f = Fixture::new().await;
+    let (c, step) = broker_fixture_policy(&f, 0, DEVELOPER_POLICY, "src", false, true).await;
+    stopped_preprompt_fixture(&f.db, &step, 0).await;
+    let verify = atm_domain::Id::new().to_string();
+    sqlx::query("INSERT INTO step_runs(id,execution_id,step_id,attempt,kind,status) VALUES(?,?,'verify_goal',1,'verify_goal','PENDING')").bind(&verify).bind(&c.id).execute(f.db.pool()).await.unwrap();
+    let (a, b) = tokio::join!(
+        f.db.queue_proven_transient_retry(&c.id, &c.claim_token, &step),
+        f.db.queue_proven_transient_retry(&c.id, &c.claim_token, &step)
+    );
+    assert_eq!(usize::from(a.unwrap()) + usize::from(b.unwrap()), 1);
+    assert!(matches!(
+        f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap(),
+        StepAdvance::Wait(_)
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+    let StepAdvance::Started(next) = f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap()
+    else {
+        panic!("retry")
+    };
+    assert_ne!(next.id, step);
+    stopped_preprompt_fixture(&f.db, &next.id, 0).await;
+    assert!(
+        !f.db
+            .queue_proven_transient_retry(&c.id, &c.claim_token, &next.id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM step_runs WHERE step_id='agent'"
+        )
+        .await,
+        2
+    );
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM executions WHERE status='COMPLETED'"
+        )
+        .await,
+        0
+    );
+    let f = Fixture::new().await;
+    let (c, step) = broker_fixture_policy(&f, 0, DEVELOPER_POLICY, "src", false, true).await;
+    stopped_preprompt_fixture(&f.db, &step, 0).await;
+    sqlx::query("UPDATE executions SET broker_mutations=1 WHERE id=?")
+        .bind(&c.id)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    assert!(
+        !f.db
+            .queue_proven_transient_retry(&c.id, &c.claim_token, &step)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn supervised_retry_preprompt_actual_owned_transport_is_classified() {
+    if std::env::var("ATM_TEST_PI_SOCKET").as_deref() != Ok("1") {
+        return;
+    }
+    use atm_infrastructure::{step_runtime::AgentStepResult, workflow::StepAdvance};
+    let f = Fixture::new().await;
+    let (c, step) = broker_fixture_policy(&f, 0, DEVELOPER_POLICY, "src", false, true).await;
+    configure_repair_rpc_fixture_mode(&f, true).await;
+    assert_eq!(
+        f.db.run_agent_step(&c.id, &c.claim_token, &step)
+            .await
+            .unwrap(),
+        AgentStepResult::Failed
+    );
+    let reason: String = sqlx::query_scalar("SELECT failure_reason FROM step_runs WHERE id=?")
+        .bind(&step)
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(reason, "PREPROMPT_TRANSPORT_TRANSIENT");
+    let verify = atm_domain::Id::new().to_string();
+    sqlx::query("INSERT INTO step_runs(id,execution_id,step_id,attempt,kind,status) VALUES(?,?,'verify_goal',1,'verify_goal','PENDING')").bind(&verify).bind(&c.id).execute(f.db.pool()).await.unwrap();
+    assert!(
+        f.db.queue_proven_transient_retry(&c.id, &c.claim_token, &step)
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap(),
+        StepAdvance::Wait(_)
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+    let StepAdvance::Started(next) = f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap()
+    else {
+        panic!("retry")
+    };
+    assert_eq!(
+        f.db.run_agent_step(&c.id, &c.claim_token, &next.id)
+            .await
+            .unwrap(),
+        AgentStepResult::Failed
+    );
+    assert!(
+        !f.db
+            .queue_proven_transient_retry(&c.id, &c.claim_token, &next.id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(count(&f.db,"SELECT count(*) FROM step_runs WHERE kind='agent' AND stopped_confirmed=1 AND runtime_identity_json IS NOT NULL").await,2);
 }

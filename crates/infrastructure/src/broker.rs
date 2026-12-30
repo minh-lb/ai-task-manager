@@ -212,12 +212,17 @@ async fn authorize(
         goal_hash,
         envelope,
     } = authorize_execution(tx, execution, claim).await?;
-    let row=sqlx::query("SELECT step_id,attempt,fix_round,agent_version_id FROM step_runs WHERE execution_id=? AND id=? AND status='RUNNING' AND kind='agent'").bind(execution).bind(step).fetch_optional(&mut **tx).await?.ok_or(BrokerError::ScopeDenied)?;
+    let row=sqlx::query("SELECT step_id,attempt,fix_round,agent_version_id,kind FROM step_runs WHERE execution_id=? AND id=? AND status='RUNNING' AND kind IN ('agent','repair')").bind(execution).bind(step).fetch_optional(&mut **tx).await?.ok_or(BrokerError::ScopeDenied)?;
     let step_id: String = row.try_get("step_id")?;
     let agent_id: String = row.try_get("agent_version_id")?;
     let attempt: i64 = row.try_get("attempt")?;
     let fix_round: i64 = row.try_get("fix_round")?;
-    if attempt < 1
+    let repair = row.try_get::<String, _>("kind")? == "repair";
+    if repair {
+        crate::repair::approved_repair_step(tx, execution, claim, step, &envelope.execution)
+            .await
+            .map_err(|_| BrokerError::ScopeDenied)?;
+    } else if attempt < 1
         || fix_round < 0
         || !envelope.execution.steps.iter().any(|s| {
             s.id == step_id
@@ -249,11 +254,12 @@ async fn authorize(
         return Err(BrokerError::ScopeDenied);
     }
     let policy = definitions::policy(tx, &agent.tool_policy_id).await?;
-    if !envelope
-        .policies
-        .tool_policies
-        .iter()
-        .any(|p| p.id == policy.id && p.hash == policy.content_hash)
+    if (repair && (!policy.policy.write_approved_scope || policy.policy.approved_checks))
+        || !envelope
+            .policies
+            .tool_policies
+            .iter()
+            .any(|p| p.id == policy.id && p.hash == policy.content_hash)
         || !policy.policy.read_approved_scope
         || policy.policy.network
         || policy.policy.arbitrary_shell

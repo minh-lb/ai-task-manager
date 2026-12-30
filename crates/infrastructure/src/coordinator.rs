@@ -35,6 +35,11 @@ pub enum ExecutionOutcome {
     AwaitingAcceptance,
     Completed,
 }
+enum RepairAdvance {
+    NotEligible,
+    Repaired,
+    Ended(ExecutionOutcome),
+}
 impl ExecutionOutcome {
     fn status(self) -> &'static str {
         match self {
@@ -139,7 +144,7 @@ async fn settle(
         reason
     };
     let terminal = outcome.status();
-    let n=sqlx::query("UPDATE executions SET status=?,failure_reason=?,stopped_confirmed=?,revision=revision+1,updated_at=?,finished_at=? WHERE id=? AND claim_token=?")
+    let n=sqlx::query("UPDATE executions SET status=?,failure_reason=?,stopped_confirmed=?,revision=revision+1,updated_at=?,finished_at=?,pending_repair_json=NULL WHERE id=? AND claim_token=?")
         .bind(terminal).bind(reason).bind(confirmed).bind(&now).bind(matches!(outcome,ExecutionOutcome::Stopped|ExecutionOutcome::Failed).then_some(&now)).bind(execution).bind(claim).execute(&mut **tx).await?.rows_affected();
     if n != 1 {
         return Err(CatalogError::InUse);
@@ -308,12 +313,65 @@ impl Database {
         let result = self.drive_claim(&c).await;
         monitor.abort();
         let _ = monitor.await;
-        match result {
+        let outcome = match result {
             Ok(r) => Ok(r),
             Err(_) => {
                 self.settle_claim(&c, ExecutionOutcome::Interrupted, "COORDINATOR_ERROR")
                     .await
             }
+        };
+        self.release_coordinator_if_idle(&c.id, &c.claim_token)
+            .await?;
+        outcome
+    }
+    async fn try_corrective_repair(&self, c: &Claim, failed: &str) -> Result<RepairAdvance> {
+        let repair = match self
+            .begin_corrective_repair(&c.id, &c.claim_token, failed)
+            .await
+        {
+            Ok(Some(id)) => id,
+            Ok(None) => return Ok(RepairAdvance::NotEligible),
+            Err(_) if self.exact_status(c).await? == "STOPPING" => {
+                return Ok(RepairAdvance::Ended(
+                    self.settle_claim(c, ExecutionOutcome::Stopped, "OPERATOR_CANCELLED")
+                        .await?,
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        let result = self.run_agent_step(&c.id, &c.claim_token, &repair).await;
+        match result {
+            Ok(AgentStepResult::Passed) => {
+                match self
+                    .finish_corrective_repair(&c.id, &c.claim_token, &repair)
+                    .await
+                {
+                    Ok(()) => Ok(RepairAdvance::Repaired),
+                    Err(_) if self.exact_status(c).await? == "STOPPING" => {
+                        Ok(RepairAdvance::Ended(
+                            self.settle_claim(c, ExecutionOutcome::Stopped, "OPERATOR_CANCELLED")
+                                .await?,
+                        ))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Ok(AgentStepResult::Interrupted) => {
+                Ok(RepairAdvance::Ended(ExecutionOutcome::Interrupted))
+            }
+            Ok(AgentStepResult::Cancelled) => Ok(RepairAdvance::Ended(
+                self.settle_claim(c, ExecutionOutcome::Stopped, "OPERATOR_CANCELLED")
+                    .await?,
+            )),
+            Ok(AgentStepResult::Failed | AgentStepResult::Blocked) => Ok(RepairAdvance::Ended(
+                self.settle_claim(c, ExecutionOutcome::Blocked, "REPAIR_FAILED")
+                    .await?,
+            )),
+            Err(_) if self.exact_status(c).await? == "STOPPING" => Ok(RepairAdvance::Ended(
+                self.settle_claim(c, ExecutionOutcome::Stopped, "OPERATOR_CANCELLED")
+                    .await?,
+            )),
+            Err(e) => Err(e),
         }
     }
     async fn drive_claim(&self, c: &Claim) -> Result<ExecutionOutcome> {
@@ -360,6 +418,9 @@ impl Database {
                 )
                 .await;
         }
+        self.drive_workflow_rounds(c).await
+    }
+    async fn drive_workflow_rounds(&self, c: &Claim) -> Result<ExecutionOutcome> {
         loop {
             if self.exact_status(c).await? == "STOPPING" {
                 return self
@@ -377,6 +438,10 @@ impl Database {
             };
             let started = match next {
                 StepAdvance::Started(step) => step,
+                StepAdvance::Wait(delay) => {
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
                 StepAdvance::Blocked => {
                     return self
                         .settle_claim(c, ExecutionOutcome::Blocked, "WORKFLOW_DEPENDENCY_FAILED")
@@ -421,7 +486,16 @@ impl Database {
                             Ok(outcome) => return Ok(outcome),
                             Err(_) => "CANDIDATE_EVIDENCE_UNAVAILABLE",
                         },
-                        Ok(false) => "FINAL_CHECK_FAILED",
+                        Ok(false) => {
+                            if started.step.on_fail == OnFail::Fix {
+                                match self.try_corrective_repair(c, &started.id).await? {
+                                    RepairAdvance::Repaired => continue,
+                                    RepairAdvance::Ended(outcome) => return Ok(outcome),
+                                    RepairAdvance::NotEligible => {}
+                                }
+                            }
+                            "FINAL_CHECK_FAILED"
+                        }
                         Err(_) => "CANDIDATE_EVIDENCE_UNAVAILABLE",
                     };
                     return self
@@ -450,6 +524,32 @@ impl Database {
                     if !started.step.required && started.step.on_fail == OnFail::Fail {
                         continue;
                     }
+                    if started.step.on_fail == OnFail::Fix {
+                        match self.try_corrective_repair(c, &started.id).await? {
+                            RepairAdvance::Repaired => continue,
+                            RepairAdvance::Ended(outcome) => return Ok(outcome),
+                            RepairAdvance::NotEligible => {}
+                        }
+                    }
+                    if started.step.on_fail == OnFail::Retry {
+                        match self
+                            .queue_proven_transient_retry(&c.id, &c.claim_token, &started.id)
+                            .await
+                        {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(_) if self.exact_status(c).await? == "STOPPING" => {
+                                return self
+                                    .settle_claim(
+                                        c,
+                                        ExecutionOutcome::Stopped,
+                                        "OPERATOR_CANCELLED",
+                                    )
+                                    .await;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
                     let (end, reason) = match started.step.on_fail {
                         OnFail::Fail if outcome == AgentStepResult::Failed => {
                             (ExecutionOutcome::Failed, "REQUIRED_STEP_FAILED")
@@ -464,6 +564,86 @@ impl Database {
                 }
             }
         }
+    }
+    async fn execute_resumed_repair(
+        &self,
+        c: Claim,
+        step: String,
+        stop: watch::Receiver<bool>,
+    ) -> Result<ExecutionOutcome> {
+        // Conservatively bound resumed time by elapsed run age. Never reset the run timeout.
+        let limit = self.general_settings().await?.settings.run_timeout_seconds;
+        let elapsed:i64=sqlx::query_scalar("SELECT CAST(MAX(0,(julianday('now')-julianday(created_at))*86400) AS INTEGER) FROM executions WHERE id=?").bind(&c.id).fetch_one(self.pool()).await?;
+        if *stop.borrow() || elapsed >= limit {
+            self.system_stop(&c.id, &c.claim_token, "REPAIR_RUN_TIMEOUT_OR_SHUTDOWN")
+                .await?;
+            return self
+                .settle_claim(
+                    &c,
+                    ExecutionOutcome::Stopped,
+                    "REPAIR_RUN_TIMEOUT_OR_SHUTDOWN",
+                )
+                .await;
+        }
+        let deadline = Instant::now() + Duration::from_secs((limit - elapsed) as u64);
+        let db = self.clone();
+        let (id, token) = (c.id.clone(), c.claim_token.clone());
+        let monitor = tokio::spawn(async move {
+            loop {
+                if *stop.borrow() || Instant::now() >= deadline {
+                    let _ = db.system_stop(&id, &token, "RUN_TIMEOUT_OR_SHUTDOWN").await;
+                    return;
+                }
+                if !db
+                    .heartbeat_claim(&id, &token, Utc::now())
+                    .await
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+        let _abort = AbortOnDrop(monitor.abort_handle());
+        let result = async {
+            match self.run_agent_step(&c.id, &c.claim_token, &step).await? {
+                AgentStepResult::Passed => {
+                    self.finish_corrective_repair(&c.id, &c.claim_token, &step)
+                        .await?;
+                    self.drive_workflow_rounds(&c).await
+                }
+                AgentStepResult::Interrupted => Ok(ExecutionOutcome::Interrupted),
+                AgentStepResult::Cancelled => {
+                    self.settle_claim(&c, ExecutionOutcome::Stopped, "OPERATOR_CANCELLED")
+                        .await
+                }
+                AgentStepResult::Failed | AgentStepResult::Blocked => {
+                    self.settle_claim(&c, ExecutionOutcome::Blocked, "REPAIR_FAILED")
+                        .await
+                }
+            }
+        }
+        .await;
+        monitor.abort();
+        let _ = monitor.await;
+        let outcome = match result {
+            Ok(v) => Ok(v),
+            Err(_) if self.exact_status(&c).await? == "STOPPING" => {
+                self.settle_claim(&c, ExecutionOutcome::Stopped, "OPERATOR_CANCELLED")
+                    .await
+            }
+            Err(_) => {
+                self.settle_claim(
+                    &c,
+                    ExecutionOutcome::Interrupted,
+                    "REPAIR_COORDINATOR_ERROR",
+                )
+                .await
+            }
+        };
+        self.release_coordinator_if_idle(&c.id, &c.claim_token)
+            .await?;
+        outcome
     }
     /// One process-local dispatcher; SQLite claims enforce durable capacity.
     pub fn start_coordinator(&self) -> (watch::Sender<bool>, JoinHandle<()>) {
@@ -481,6 +661,18 @@ impl Database {
                 }
                 if *rx.borrow() {
                     break;
+                }
+                match db.claim_ready_repair().await {
+                    Ok(Some((claim, step))) => {
+                        let db = db.clone();
+                        let worker_stop = rx.clone();
+                        workers.spawn(async move {
+                            db.execute_resumed_repair(claim, step, worker_stop).await
+                        });
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(_) => eprintln!("Repair dispatch unavailable; durable intent retained."),
                 }
                 match db.claim_ready_work(Utc::now()).await {
                     Ok(Some(claim)) => {
