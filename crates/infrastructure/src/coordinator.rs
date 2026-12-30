@@ -32,6 +32,8 @@ pub enum ExecutionOutcome {
     Failed,
     Blocked,
     Interrupted,
+    AwaitingAcceptance,
+    Completed,
 }
 impl ExecutionOutcome {
     fn status(self) -> &'static str {
@@ -40,6 +42,8 @@ impl ExecutionOutcome {
             Self::Failed => "FAILED",
             Self::Blocked => "BLOCKED",
             Self::Interrupted => "INTERRUPTED",
+            Self::AwaitingAcceptance => "AWAITING_ACCEPTANCE",
+            Self::Completed => "COMPLETED",
         }
     }
 }
@@ -410,7 +414,13 @@ impl Database {
                         )
                         .await
                     {
-                        Ok(true) => "FINAL_ACCEPTANCE_REQUIRED",
+                        Ok(true) => match self
+                            .publish_verified_candidate(&c.id, &c.claim_token, &started.id)
+                            .await
+                        {
+                            Ok(outcome) => return Ok(outcome),
+                            Err(_) => "CANDIDATE_EVIDENCE_UNAVAILABLE",
+                        },
                         Ok(false) => "FINAL_CHECK_FAILED",
                         Err(_) => "CANDIDATE_EVIDENCE_UNAVAILABLE",
                     };

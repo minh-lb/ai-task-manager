@@ -1034,3 +1034,244 @@ async fn chat_http_is_authenticated_scoped_and_readonly() {
     assert_eq!(history["items"].as_array().unwrap().len(), 2);
     assert_eq!(sqlx_count(&db, "SELECT count(*) FROM tasks").await, 0);
 }
+
+#[tokio::test]
+async fn candidate_acceptance_http_requires_operator_and_exact_frozen_digest() {
+    use atm_application::{
+        catalog::{CreateProject, RepositoryInput},
+        definitions::{AgentConfig, DEVELOPER_POLICY},
+        goals::{ApproveGoal, EditGoal},
+        settings::{ProviderInput, ProviderKind},
+        tasks::{ExecutionSelection, Priority, StartMode, TaskCreate},
+    };
+    let temp = tempdir().unwrap();
+    let data = DataDirectory::open(&temp.path().join("data")).unwrap();
+    let db = Database::open(data.path()).await.unwrap();
+    let p = db
+        .create_project(
+            CreateProject {
+                name: "Acceptance".into(),
+            },
+            "project",
+        )
+        .await
+        .unwrap();
+    let repo_path = temp.path().join("repo");
+    git_repo(&repo_path);
+    let repo = db
+        .create_repository(
+            &p.id,
+            RepositoryInput {
+                name: "Repo".into(),
+                path: repo_path.to_str().unwrap().into(),
+                default_branch: "main".into(),
+                checks: vec![],
+            },
+            "repo",
+        )
+        .await
+        .unwrap();
+    let provider = db
+        .create_provider(
+            ProviderInput {
+                name: "Fixture".into(),
+                kind: ProviderKind::Openai,
+                endpoint: "https://api.openai.com/v1".into(),
+                model: "gpt-5.2".into(),
+            },
+            "provider",
+        )
+        .await
+        .unwrap();
+    let agent = db
+        .create_agent(
+            AgentConfig {
+                name: "Fixture".into(),
+                provider_id: provider.id,
+                model: "gpt-5.2".into(),
+                system_prompt: "Fixture".into(),
+                skill_version_ids: vec![],
+                tool_policy_id: DEVELOPER_POLICY.into(),
+                timeout_seconds: 600,
+            },
+            "agent",
+        )
+        .await
+        .unwrap();
+    let t = db
+        .create_task(
+            TaskCreate {
+                title: "Acceptance".into(),
+                instructions: "Confirm the exact candidate".into(),
+                project_id: p.id,
+                repository_ids: vec![repo.id],
+                execution: ExecutionSelection::SingleAgent {
+                    agent_version_id: agent.latest_version.id,
+                },
+                priority: Priority::Normal,
+                start_mode: StartMode::Auto,
+            },
+            "task",
+        )
+        .await
+        .unwrap();
+    let j = db
+        .start_goal_job(&t.id, 1, None, None, "job", true)
+        .await
+        .unwrap();
+    for _ in 0..250 {
+        if db.get_goal_job(&j.id).await.unwrap().status == "SUCCEEDED" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let mut goal = db.get_goal_version(&t.id, 1).await.unwrap().envelope.goal;
+    goal.constraints = vec![];
+    db.edit_goal(
+        &t.id,
+        EditGoal {
+            revision: 3,
+            base_version: 1,
+            goal,
+        },
+        "edit",
+    )
+    .await
+    .unwrap();
+    let v = db.get_goal_version(&t.id, 2).await.unwrap();
+    db.approve_goal(
+        &t.id,
+        ApproveGoal {
+            revision: 4,
+            version: 2,
+            hash: v.hash,
+        },
+        "approve",
+    )
+    .await
+    .unwrap();
+    let c = db
+        .claim_next(chrono::Utc::now() + chrono::Duration::seconds(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        db.provision_claim(&c.id, &c.claim_token).await.unwrap(),
+        atm_infrastructure::workspace::ProvisionOutcome::Ready
+    );
+    db.initialize_workflow(&c.id, &c.claim_token).await.unwrap();
+    use atm_infrastructure::workflow::StepAdvance;
+    let StepAdvance::Started(agent) = db.advance_workflow(&c.id, &c.claim_token).await.unwrap()
+    else {
+        panic!("agent")
+    };
+    // Trusted predecessor fixture only; no fake provider inference.
+    sqlx::query("UPDATE step_runs SET status='PASSED' WHERE id=?")
+        .bind(&agent.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let StepAdvance::Started(verify) = db.advance_workflow(&c.id, &c.claim_token).await.unwrap()
+    else {
+        panic!("verify")
+    };
+    assert!(
+        db.run_candidate_checks(&c.id, &c.claim_token, &verify.id, 30)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        db.publish_verified_candidate(&c.id, &c.claim_token, &verify.id)
+            .await
+            .unwrap(),
+        atm_infrastructure::coordinator::ExecutionOutcome::AwaitingAcceptance
+    );
+    let client = Client::new(db.clone()).await;
+    let path = format!("/tasks/{}/acceptance", t.id);
+    let uri = format!("/api/v1{path}");
+    let unauthorized = client
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&uri)
+                .header("host", "127.0.0.1:9913")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), 401);
+    let (status, d) = client.call("GET", &path, Value::Null, None).await;
+    assert_eq!(status, 200, "{d}");
+    assert_eq!(d["pendingCriteria"][0]["id"], "manual");
+    let artifact = d["evidence"][0]["artifactId"].as_str().unwrap();
+    let download = client
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/artifacts/{artifact}"))
+                .header("host", "127.0.0.1:9913")
+                .header("cookie", &client.cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(download.status(), 200);
+    assert!(
+        download.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;")
+    );
+    let bytes = to_bytes(download.into_body(), 1024 * 1024).await.unwrap();
+    assert_eq!(
+        atm_application::definitions::text_hash(&bytes),
+        d["evidence"][0]["sha256"].as_str().unwrap()
+    );
+
+    let body = json!({"revision":d["revision"],"executionId":d["executionId"],"goalHash":d["goalHash"],"candidateDigest":d["candidateDigest"],"decision":"accept"});
+    let missing_csrf = client
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(&uri)
+                .header("host", "127.0.0.1:9913")
+                .header("origin", "http://127.0.0.1:9913")
+                .header("cookie", &client.cookie)
+                .header("content-type", "application/json")
+                .header("idempotency-key", "no-csrf")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_csrf.status(), 403);
+    let mut wrong = body.clone();
+    wrong["candidateDigest"] = json!("a".repeat(64));
+    assert_eq!(
+        client
+            .call("POST", &path, wrong, Some("wrong-digest"))
+            .await
+            .0,
+        409
+    );
+    let (status, done) = client
+        .call("POST", &path, body.clone(), Some("accept"))
+        .await;
+    assert_eq!(status, 200, "{done}");
+    assert_eq!(done["status"], "COMPLETED");
+    assert_eq!(
+        client.call("POST", &path, body, Some("accept")).await,
+        (200, done)
+    );
+    assert_eq!(
+        sqlx_count(&db, "SELECT count(*) FROM manual_acceptances").await,
+        1
+    );
+    assert_eq!(sqlx_count(&db, "SELECT count(*) FROM repo_locks").await, 0);
+}

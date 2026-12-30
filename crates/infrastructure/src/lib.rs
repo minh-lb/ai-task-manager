@@ -283,6 +283,7 @@ pub mod readonly_git;
 
 pub mod process_identity;
 
+mod acceptance;
 pub mod candidate;
 pub mod check_runtime;
 pub mod coordinator;

@@ -252,7 +252,7 @@ impl Database {
         Ok(passed)
     }
 
-    pub(crate) async fn run_candidate_checks(
+    pub async fn run_candidate_checks(
         &self,
         execution: &str,
         claim: &str,
@@ -289,8 +289,36 @@ impl Database {
         if current.workspace_digest != candidate.workspace_digest {
             return Err(BrokerError::Conflict);
         }
+        let digest = self
+            .verified_candidate_digest(
+                execution,
+                claim,
+                step,
+                &candidate,
+                candidate::ManifestAuthority::Verify,
+            )
+            .await?;
+        let mut tx = self.begin().await.map_err(|_| BrokerError::Unavailable)?;
+        let fresh = candidate::verifier_authority(&mut tx, execution, claim, step).await?;
+        let n = sqlx::query("UPDATE executions SET candidate_digest=?,updated_at=? WHERE id=? AND claim_token=? AND status='VERIFYING' AND goal_hash=? AND workspace_digest=?")
+            .bind(digest).bind(catalog::now()).bind(execution).bind(claim).bind(&fresh.goal_hash).bind(&candidate.workspace_digest).execute(&mut *tx).await?.rows_affected();
+        if n != 1 {
+            return Err(BrokerError::Conflict);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+    /// Re-read all trusted evidence under the caller's exclusive candidate gate.
+    pub(crate) async fn verified_candidate_digest(
+        &self,
+        execution: &str,
+        claim: &str,
+        step: &str,
+        candidate: &CandidateManifest,
+        mode: candidate::ManifestAuthority<'_>,
+    ) -> Result<String> {
         let mut tx = self.pool().begin().await?;
-        let auth = candidate::verifier_authority(&mut tx, execution, claim, step).await?;
+        let auth = candidate::manifest_authority(&mut tx, execution, claim, step, mode).await?;
         let mut attempts = Vec::new();
         for s in
             auth.envelope.execution.steps.iter().filter(|s| {
@@ -328,7 +356,7 @@ impl Database {
                 return Err(BrokerError::Conflict);
             }
         }
-        let review_links=sqlx::query("SELECT c.criterion_id,c.evidence_id FROM criterion_evidence c JOIN evidence e ON e.id=c.evidence_id AND e.goal_id=c.goal_id WHERE e.execution_id=? AND e.goal_hash=? AND e.workspace_digest=? AND e.type='review'")
+        let review_links=sqlx::query("SELECT c.criterion_id,c.evidence_id FROM criterion_evidence c JOIN evidence e ON e.id=c.evidence_id AND e.goal_id=c.goal_id WHERE e.execution_id=? AND e.goal_hash=? AND e.workspace_digest=? AND e.type IN ('review','command')")
             .bind(execution).bind(&auth.goal_hash).bind(&candidate.workspace_digest).fetch_all(&mut *tx).await?;
         let links: std::collections::BTreeSet<(String, String)> = review_links
             .into_iter()
@@ -392,11 +420,73 @@ impl Database {
                 return Err(BrokerError::Conflict);
             }
             let evidence_id: String = r.try_get("id")?;
+            if kind == "command" {
+                let check = metadata["checkId"].as_str().ok_or(BrokerError::Conflict)?;
+                let spec = required_checks(&auth.envelope)
+                    .into_iter()
+                    .find(|c| c.id == check)
+                    .ok_or(BrokerError::Conflict)?;
+                if serde_json::from_slice::<Value>(&bytes)? != metadata
+                    || metadata["argvHash"] != canonical_hash(&spec.argv)?
+                    || metadata["cwd"] != spec.cwd_relative
+                    || metadata["repositoryId"] != spec.repository_id
+                    || metadata["snapshotDigest"]
+                        != candidate.check_snapshot_digest(&auth.envelope)?
+                    || metadata["exitCode"] != 0
+                    || metadata["status"] != "FINISHED"
+                    || metadata["stoppedConfirmed"] != true
+                    || metadata["truncated"] != false
+                    || !metadata["errorCode"].is_null()
+                {
+                    return Err(BrokerError::Conflict);
+                }
+                for c in auth.envelope.goal.acceptance_criteria.iter().filter(|c| {
+                    c.required
+                        && c.method == CriterionMethod::Command
+                        && c.check_ids.contains(&spec.id)
+                }) {
+                    if !links.contains(&(c.id.clone(), evidence_id.clone())) {
+                        return Err(BrokerError::Conflict);
+                    }
+                }
+                let jid = metadata["jobId"]
+                    .as_str()
+                    .filter(|id| crate::broker::valid_id(id))
+                    .ok_or(BrokerError::Conflict)?;
+                let row=sqlx::query("SELECT stdout_hash,stderr_hash,stdout_bytes,stderr_bytes FROM sandbox_jobs WHERE id=? AND execution_id=? AND claim_token=? AND step_run_id=? AND check_id=? AND goal_hash=? AND status='FINISHED' AND exit_code=0 AND stopped_confirmed=1 AND truncated=0 AND error_code IS NULL AND snapshot_digest=?")
+                    .bind(jid).bind(execution).bind(claim).bind(step).bind(&spec.id).bind(&auth.goal_hash).bind(candidate.check_snapshot_digest(&auth.envelope)?).fetch_optional(self.pool()).await?.ok_or(BrokerError::Conflict)?;
+                for (filename, hash_col, size_col, meta_key) in [
+                    ("stdout.bin", "stdout_hash", "stdout_bytes", "stdoutHash"),
+                    ("stderr.bin", "stderr_hash", "stderr_bytes", "stderrHash"),
+                ] {
+                    let hash: String = row.try_get(hash_col)?;
+                    let size: i64 = row.try_get(size_col)?;
+                    let db = self.clone();
+                    let eid = execution.to_owned();
+                    let job = jid.to_owned();
+                    let output = tokio::task::spawn_blocking(move || {
+                        read_private(&db, &["sandboxes", &eid, &job], filename, 1024 * 1024)
+                    })
+                    .await
+                    .map_err(|_| BrokerError::Unavailable)??;
+                    if metadata[meta_key] != hash
+                        || output.len() as i64 != size
+                        || text_hash(&output) != hash
+                    {
+                        return Err(BrokerError::Conflict);
+                    }
+                }
+            }
+            if kind == "diff"
+                && serde_json::from_slice::<Value>(&bytes)? != serde_json::to_value(candidate)?
+            {
+                return Err(BrokerError::Conflict);
+            }
             if kind == "review" {
                 for criterion in crate::review_evidence::verified_review_criteria(
                     &bytes,
                     &auth.envelope,
-                    &candidate,
+                    candidate,
                 )? {
                     if !links.contains(&(criterion.clone(), evidence_id.clone())) {
                         return Err(BrokerError::Conflict);
@@ -423,18 +513,7 @@ impl Database {
         let digest = canonical_hash(
             &json!({"goalHash":auth.goal_hash,"workspaceDigest":candidate.workspace_digest,"mandatoryAttempts":attempts,"evidence":evidence}),
         )?;
-        let mut tx = self.begin().await.map_err(|_| BrokerError::Unavailable)?;
-        let fresh = candidate::verifier_authority(&mut tx, execution, claim, step).await?;
-        if fresh.goal_hash != auth.goal_hash {
-            return Err(BrokerError::Conflict);
-        }
-        let n = sqlx::query("UPDATE executions SET candidate_digest=?,updated_at=? WHERE id=? AND claim_token=? AND status='VERIFYING' AND workspace_digest=?")
-            .bind(digest).bind(catalog::now()).bind(execution).bind(claim).bind(&candidate.workspace_digest).execute(&mut *tx).await?.rows_affected();
-        if n != 1 {
-            return Err(BrokerError::Conflict);
-        }
-        tx.commit().await?;
-        Ok(true)
+        Ok(digest)
     }
 }
 

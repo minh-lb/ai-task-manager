@@ -113,7 +113,23 @@ pub(crate) async fn authorize_execution(
     execution: &str,
     claim: &str,
 ) -> Result<ExecutionAuthority> {
-    let row=sqlx::query("SELECT task_id,goal_id,goal_hash,snapshot_json,status FROM executions WHERE id=? AND claim_token=? AND status IN ('RUNNING','VERIFYING','FIXING') AND stopped_confirmed=0 AND provisioned_at IS NOT NULL AND provisioning_token IS NOT NULL").bind(execution).bind(claim).fetch_optional(&mut **tx).await?.ok_or(BrokerError::ScopeDenied)?;
+    authorize_execution_phase(tx, execution, claim, false).await
+}
+/// Exact known-stopped idle candidate only; never used for model/tool authority.
+pub(crate) async fn authorize_idle_candidate(
+    tx: &mut Transaction<'_, Sqlite>,
+    execution: &str,
+    claim: &str,
+) -> Result<ExecutionAuthority> {
+    authorize_execution_phase(tx, execution, claim, true).await
+}
+async fn authorize_execution_phase(
+    tx: &mut Transaction<'_, Sqlite>,
+    execution: &str,
+    claim: &str,
+    idle: bool,
+) -> Result<ExecutionAuthority> {
+    let row=sqlx::query("SELECT task_id,goal_id,goal_hash,snapshot_json,status FROM executions WHERE id=? AND claim_token=? AND ((?=0 AND status IN ('RUNNING','VERIFYING','FIXING') AND stopped_confirmed=0) OR (?=1 AND status='AWAITING_ACCEPTANCE' AND stopped_confirmed=1 AND candidate_digest IS NOT NULL AND workspace_digest IS NOT NULL)) AND provisioned_at IS NOT NULL AND provisioning_token IS NOT NULL").bind(execution).bind(claim).bind(idle).bind(idle).fetch_optional(&mut **tx).await?.ok_or(BrokerError::ScopeDenied)?;
     let task_id: String = row.try_get("task_id")?;
     let goal_id: String = row.try_get("goal_id")?;
     let goal_hash: String = row.try_get("goal_hash")?;
@@ -127,10 +143,13 @@ pub(crate) async fn authorize_execution(
         return Err(BrokerError::ScopeDenied);
     }
     let t = task_tx(tx, &task_id).await?;
-    if !matches!(
-        t.status,
-        TaskStatus::Running | TaskStatus::Verifying | TaskStatus::Fixing
-    ) || t.status.as_str() != status
+    if (idle && t.status != TaskStatus::AwaitingAcceptance)
+        || (!idle
+            && !matches!(
+                t.status,
+                TaskStatus::Running | TaskStatus::Verifying | TaskStatus::Fixing
+            ))
+        || t.status.as_str() != status
     {
         return Err(BrokerError::ScopeDenied);
     }
