@@ -199,3 +199,20 @@ pub struct ScopeRevision {
     pub execution: ExecutionSelection,
     pub feedback: Option<String>,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AcceptanceDecision {
+    Accept,
+    Reject,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AcceptanceCommand {
+    pub revision: i64,
+    pub execution_id: String,
+    pub goal_hash: String,
+    pub candidate_digest: String,
+    pub decision: AcceptanceDecision,
+    pub reason: Option<String>,
+}

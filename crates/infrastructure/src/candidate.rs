@@ -74,6 +74,7 @@ impl CandidateManifest {
 #[derive(Clone, Copy)]
 pub(crate) enum ManifestAuthority<'a> {
     Verify,
+    Idle,
     Reviewer { session: &'a str, after_stop: bool },
 }
 pub(crate) async fn manifest_authority(
@@ -85,6 +86,7 @@ pub(crate) async fn manifest_authority(
 ) -> Result<broker::ExecutionAuthority> {
     match mode {
         ManifestAuthority::Verify => verifier_authority(tx, execution, claim, step).await,
+        ManifestAuthority::Idle => verifier_authority_phase(tx, execution, claim, step, true).await,
         ManifestAuthority::Reviewer {
             session,
             after_stop,
@@ -135,17 +137,36 @@ pub(crate) async fn verifier_authority(
     claim: &str,
     step: &str,
 ) -> Result<broker::ExecutionAuthority> {
-    let authority = broker::authorize_execution(tx, execution, claim).await?;
+    verifier_authority_phase(tx, execution, claim, step, false).await
+}
+async fn verifier_authority_phase(
+    tx: &mut Transaction<'_, Sqlite>,
+    execution: &str,
+    claim: &str,
+    step: &str,
+    idle: bool,
+) -> Result<broker::ExecutionAuthority> {
+    let authority = if idle {
+        broker::authorize_idle_candidate(tx, execution, claim).await?
+    } else {
+        broker::authorize_execution(tx, execution, claim).await?
+    };
     let state: String =
         sqlx::query_scalar("SELECT status FROM executions WHERE id=? AND claim_token=?")
             .bind(execution)
             .bind(claim)
             .fetch_one(&mut **tx)
             .await?;
-    if state != "VERIFYING" {
+    if state
+        != (if idle {
+            "AWAITING_ACCEPTANCE"
+        } else {
+            "VERIFYING"
+        })
+    {
         return Err(BrokerError::ScopeDenied);
     }
-    let step_id:String=sqlx::query_scalar("SELECT step_id FROM step_runs WHERE id=? AND execution_id=? AND kind='verify_goal' AND status='RUNNING' AND agent_version_id IS NULL").bind(step).bind(execution).fetch_optional(&mut **tx).await?.ok_or(BrokerError::ScopeDenied)?;
+    let step_id:String=sqlx::query_scalar("SELECT step_id FROM step_runs WHERE id=? AND execution_id=? AND kind='verify_goal' AND status='RUNNING' AND agent_version_id IS NULL AND runtime_kind='none' AND session_id IS NULL AND launch_intent=0 AND stopped_confirmed=1 AND NOT EXISTS(SELECT 1 FROM step_runs newer WHERE newer.execution_id=step_runs.execution_id AND newer.step_id=step_runs.step_id AND (newer.fix_round>step_runs.fix_round OR (newer.fix_round=step_runs.fix_round AND newer.attempt>step_runs.attempt)))").bind(step).bind(execution).fetch_optional(&mut **tx).await?.ok_or(BrokerError::ScopeDenied)?;
     if !authority
         .envelope
         .execution
