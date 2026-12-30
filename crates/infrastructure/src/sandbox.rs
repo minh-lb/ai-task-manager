@@ -201,7 +201,7 @@ impl Database {
         Ok(())
     }
     pub(crate) async fn interrupt_sandbox_jobs(&self) -> Result<()> {
-        sqlx::query("UPDATE sandbox_jobs SET status='INTERRUPTED',error_code='PROCESS_RESTART',updated_at=? WHERE status IN ('PREPARING','SNAPSHOT_READY','CREATING','CREATED','RUNNING')").bind(catalog::now()).execute(self.pool()).await?;
+        sqlx::query("UPDATE sandbox_jobs SET interrupted_from=status,status='INTERRUPTED',error_code='PROCESS_RESTART',updated_at=? WHERE status IN ('PREPARING','SNAPSHOT_READY','CREATING','CREATED','RUNNING')").bind(catalog::now()).execute(self.pool()).await?;
         Ok(())
     }
 }

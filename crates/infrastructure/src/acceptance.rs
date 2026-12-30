@@ -427,7 +427,16 @@ impl Database {
             if n != 1 {
                 return Err(CatalogError::InUse);
             }
-            let n=sqlx::query("UPDATE executions SET status='BLOCKED',failure_reason='OPERATOR_REJECTED',candidate_digest=NULL,revision=revision+1,updated_at=? WHERE id=? AND status='AWAITING_ACCEPTANCE'").bind(&now).bind(&cmd.execution_id).execute(&mut *tx).await?.rows_affected();
+            let queued = crate::repair::rejection_intent(
+                &mut tx,
+                &cmd.execution_id,
+                &fresh.envelope,
+                &step,
+                &id,
+                cmd.reason.as_deref(),
+            )
+            .await?;
+            let n=sqlx::query("UPDATE executions SET status='BLOCKED',failure_reason=?,pending_repair_json=?,candidate_digest=NULL,workspace_digest=NULL,revision=revision+1,updated_at=? WHERE id=? AND status='AWAITING_ACCEPTANCE'").bind(if queued.is_some(){"WAITING_FOR_SLOT"}else{"OPERATOR_REJECTED"}).bind(queued.as_ref().map(serde_json::Value::to_string)).bind(&now).bind(&cmd.execution_id).execute(&mut *tx).await?.rows_affected();
             if n != 1 {
                 return Err(CatalogError::InUse);
             }
@@ -441,7 +450,7 @@ impl Database {
                 &cmd.execution_id,
                 rev + 1,
                 "execution.rejected",
-                json!({"acceptanceId":id,"candidateDigest":digest,"locksRetained":true}),
+                json!({"acceptanceId":id,"candidateDigest":digest,"locksRetained":true,"repairQueued":queued.is_some()}),
             )
             .await?;
         }

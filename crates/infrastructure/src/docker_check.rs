@@ -544,7 +544,7 @@ impl Database {
     }
     async fn interrupted_check(&self, p: &PreparedCheck, code: &str) -> Result<CheckResult> {
         let mut tx = self.begin().await.map_err(|_| BrokerError::Unavailable)?;
-        let n=sqlx::query("UPDATE sandbox_jobs SET status='INTERRUPTED',error_code=?,updated_at=? WHERE id=? AND execution_id=? AND claim_token=? AND status IN ('CREATING','CREATED','RUNNING')").bind(code).bind(catalog::now()).bind(&p.id).bind(&p.execution_id).bind(&p.claim_token).execute(&mut *tx).await?.rows_affected();
+        let n=sqlx::query("UPDATE sandbox_jobs SET interrupted_from=status,status='INTERRUPTED',error_code=?,updated_at=? WHERE id=? AND execution_id=? AND claim_token=? AND status IN ('CREATING','CREATED','RUNNING')").bind(code).bind(catalog::now()).bind(&p.id).bind(&p.execution_id).bind(&p.claim_token).execute(&mut *tx).await?.rows_affected();
         if n != 1 {
             return Err(BrokerError::Conflict);
         }
@@ -813,6 +813,77 @@ impl Database {
         let exit = (state.status == "exited").then_some(state.exit_code);
         self.finish_check(&p, &id, exit, code, output, repos).await
     }
+}
+
+/// Recovery uses only durable manager-owned full container IDs and exact labels.
+/// A successful daemon list is necessary to establish absence, never a failed inspect.
+pub(crate) async fn reconcile_container(
+    db: &Database,
+    p: &PreparedCheck,
+    id: &str,
+    action: atm_application::tasks::ReconcileAction,
+) -> bool {
+    use atm_application::tasks::ReconcileAction;
+    if !cfg!(target_os = "linux")
+        || !hex_id(id)
+        || !broker::valid_id(&p.id)
+        || !broker::valid_id(&p.execution_id)
+        || p.container_name != format!("atm-check-{}", p.id)
+        || workspace_git::workspace_key(&db.data_root).ok().as_deref() != Some(&db.data_root_key)
+    {
+        return false;
+    }
+    let parent = db.data_root.join("dispatch-probes");
+    if workspace_git::private_parent(&parent).is_err() {
+        return false;
+    }
+    let Ok(config) = workspace_git::OwnedDir::create(&parent.join(catalog::id())) else {
+        return false;
+    };
+    let args = vec![
+        "container".into(),
+        "ls".into(),
+        "-a".into(),
+        "--no-trunc".into(),
+        "--filter".into(),
+        format!("id={id}"),
+        "--format".into(),
+        "{{.ID}}".into(),
+    ];
+    let result = async {
+        let out = cli(config.path(), &args, Duration::from_secs(10), None)
+            .await
+            .ok()?;
+        if !out.ok() {
+            return None;
+        }
+        let ids = std::str::from_utf8(&out.stdout)
+            .ok()?
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>();
+        if ids.is_empty() {
+            return Some(true);
+        }
+        if ids != [id] {
+            return None;
+        }
+        let c = inspect(config.path(), p, id).await.ok()?;
+        if action == ReconcileAction::Inspect {
+            return Some(false);
+        }
+        if !c.state.stopped() && action != ReconcileAction::TerminateOwned {
+            return Some(false);
+        }
+        // Reinspect in stop_remove; only this immutable full ID and owner labels
+        // may be targeted. No numeric PID from disk is ever signalled.
+        stop_remove(config.path(), p, id).await.ok()?;
+        Some(true)
+    }
+    .await
+    .unwrap_or(false);
+    config.rollback().is_ok() && result
 }
 
 #[cfg(test)]

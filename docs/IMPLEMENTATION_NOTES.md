@@ -181,3 +181,55 @@ known-stopped execution with locks retained. No model response can accept.
 Machine-only command criteria may complete without operator decision only
 after the actual deterministic checks pass. Migration 0015 adds durable
 acceptance, completion and post-acceptance evidence fences.
+
+### M6.3a — explicit interrupted execution reconciliation
+
+The recovery command uses the exact execution revision and durably
+owned identities. Inspection returns blockers without modifying state.
+A live or unknown Pi group remains uncertain; recovery never signals
+a numeric PID recovered from disk. Only a verified absent owned group
+can be retired. Sandbox interrupted phase is recorded before startup
+changes status; PREPARING/SNAPSHOT_READY are proven pre-create, while
+unknown create intent remains blocked. On Linux, a persisted full
+container ID plus owner labels and name allow explicit removal of an
+already stopped container, or explicit termination of that exact owned
+container. Absence requires a successful trusted daemon list. No
+container name or arbitrary command is accepted from the operator.
+After all proof, retire the old execution/task STOPPED and release the
+exact locks atomically; do not requeue or reuse its modified worktree.
+Uncertain provisioning, processes, containers or lock identity retain
+locks and capacity. Historical step attempts and evidence are preserved.
+
+### M6.3b — bounded corrective repair and retry
+
+An actual stopped nonzero check or structured material review failure can
+consume a fix round only under the approved step's Fix policy, bounded by
+the approved and general configuration. The manager starts the exact
+designated Developer version with the same scoped typed tools and safe
+criterion/check/finding evidence; invalid or unknown failures do not
+authorize a repair. The old candidate digest is cleared and history is
+retained. A successfully stopped repair starts a fresh full workflow
+round, including mandatory checks and final verification. An explicit
+rejection queues durable repair intent only where designated Agent and
+budget permit; the old coordinator must drain and release its lease,
+then SQLite atomically reserves an available slot and retains all
+repository locks before starting FIXING. No new worktree or claim token.
+The resumed worker conservatively uses the remaining wall-clock run
+timeout including idle time, rather than resetting its timeout.
+
+Retry is allowed only for trusted pre-prompt transport failure with real
+stopped process evidence, no sandbox job and unchanged mutation baseline,
+and the approved Retry policy. Attempts and exponential 2/4/8-second
+backoff with bounded jitter are durable; old attempts are never reset.
+The pinned Pi RPC exposes error text but no authenticated structured
+HTTP status/Retry-After for provider failures; prompt-phase 429/5xx text
+is deliberately not guessed from free text. Unknown or potentially
+side-effecting failures remain blocked for operator action.
+
+A confirmed correctable failure after the approved repair budget is exhausted
+settles as FAILED with the stopped execution proof and intact history; unknown
+or unproven failures remain blocked or interrupted. No additional repair or
+criteria change is permitted.
+Reducing the global fix-round budget atomically retires newly exhausted
+waiting repair intents with their locks and history retained, so they cannot
+starve an eligible repair or report a misleading slot wait.

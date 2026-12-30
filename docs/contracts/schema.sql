@@ -117,6 +117,7 @@ CREATE TABLE executions (
   pending_repair_json TEXT CHECK(pending_repair_json IS NULL OR json_valid(pending_repair_json)),
   revision INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT,
   coordinator_token TEXT,
+  coordinator_released INTEGER NOT NULL DEFAULT 0 CHECK(coordinator_released IN (0,1)),
   UNIQUE(task_id,run_number), UNIQUE(id,goal_id), UNIQUE(id,goal_id,goal_hash), UNIQUE(id,goal_hash), UNIQUE(id,claim_token),
   FOREIGN KEY(task_id,goal_id,goal_hash) REFERENCES goal_approvals(task_id,goal_id,content_hash),
   CHECK(status NOT IN ('COMPLETED','STOPPED','FAILED') OR stopped_confirmed=1)
@@ -150,6 +151,7 @@ CREATE TABLE step_runs (
   runtime_kind TEXT NOT NULL DEFAULT 'none' CHECK(runtime_kind IN ('none','pi')),
   launch_intent INTEGER NOT NULL DEFAULT 0 CHECK(launch_intent IN (0,1)),
   stopped_confirmed INTEGER NOT NULL DEFAULT 1 CHECK(stopped_confirmed IN (0,1)),
+  mutation_baseline INTEGER CHECK(mutation_baseline IS NULL OR mutation_baseline>=0), retry_not_before TEXT,
   UNIQUE(execution_id,step_id,fix_round,attempt), UNIQUE(execution_id,id)
 );
 CREATE TABLE log_chunks (
@@ -321,6 +323,7 @@ CREATE TABLE sandbox_jobs (
   truncated INTEGER NOT NULL DEFAULT 0 CHECK(truncated IN (0,1)),
   cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0,1)),
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT,
+  interrupted_from TEXT CHECK(interrupted_from IS NULL OR interrupted_from IN ('PREPARING','SNAPSHOT_READY','CREATING','CREATED','RUNNING')),
   FOREIGN KEY(execution_id,claim_token) REFERENCES executions(id,claim_token),
   FOREIGN KEY(execution_id,goal_hash) REFERENCES executions(id,goal_hash),
   FOREIGN KEY(execution_id,step_run_id) REFERENCES step_runs(execution_id,id),
@@ -493,3 +496,19 @@ BEGIN SELECT RAISE(ABORT,'completion requires the verified candidate and decisio
 CREATE TRIGGER accepted_evidence_frozen BEFORE INSERT ON evidence
 WHEN NEW.type!='manual' AND EXISTS(SELECT 1 FROM manual_acceptances d WHERE d.execution_id=NEW.execution_id AND d.decision='accept')
 BEGIN SELECT RAISE(ABORT,'automated evidence frozen after acceptance'); END;
+
+CREATE TRIGGER sandbox_recovery_phase_immutable BEFORE UPDATE OF interrupted_from ON sandbox_jobs
+WHEN (OLD.interrupted_from IS NOT NULL AND NEW.interrupted_from IS NOT OLD.interrupted_from)
+ OR (OLD.interrupted_from IS NULL AND NEW.interrupted_from IS NOT NULL AND (NEW.status!='INTERRUPTED' OR NEW.interrupted_from!=OLD.status))
+BEGIN SELECT RAISE(ABORT,'sandbox interrupted phase immutable'); END;
+
+CREATE TRIGGER coordinator_release_gate BEFORE UPDATE OF coordinator_released ON executions
+WHEN (OLD.coordinator_released=0 AND NEW.coordinator_released=1 AND (NEW.status NOT IN ('BLOCKED','AWAITING_ACCEPTANCE') OR NEW.stopped_confirmed!=1))
+ OR (OLD.coordinator_released=1 AND NEW.coordinator_released=0 AND (OLD.status!='BLOCKED' OR OLD.stopped_confirmed!=1 OR OLD.pending_repair_json IS NULL OR NEW.status!='FIXING' OR NEW.stopped_confirmed!=0))
+BEGIN SELECT RAISE(ABORT,'coordinator release and repair claim fence'); END;
+
+CREATE TRIGGER retry_baseline_immutable BEFORE UPDATE OF mutation_baseline,retry_not_before ON step_runs
+WHEN (OLD.mutation_baseline IS NOT NULL AND NEW.mutation_baseline IS NOT OLD.mutation_baseline)
+ OR (OLD.mutation_baseline IS NULL AND NEW.mutation_baseline IS NOT NULL AND (OLD.status!='RUNNING' OR OLD.runtime_kind!='none' OR NEW.runtime_kind!='pi'))
+ OR NEW.retry_not_before IS NOT OLD.retry_not_before
+BEGIN SELECT RAISE(ABORT,'retry attempt baseline/deadline immutable'); END;
