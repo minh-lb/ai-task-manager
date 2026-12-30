@@ -2765,10 +2765,12 @@ async fn supervised_workflow_check_requires_actual_success_and_stops_without_unl
         .await,
         1
     );
+    // FINISHED means the container exited and its result was captured, not
+    // that the check passed. Exit 7 must remain FINISHED with real evidence.
     assert_eq!(
         count(
             &f.db,
-            "SELECT count(*) FROM sandbox_jobs WHERE status='FAILED' AND stopped_confirmed=1"
+            "SELECT count(*) FROM sandbox_jobs WHERE stopped_confirmed=1 AND ((status='FINISHED' AND exit_code=7 AND error_code IS NULL AND truncated=0 AND stdout_hash IS NOT NULL AND stderr_hash IS NOT NULL) OR (status='FAILED' AND error_code IS NOT NULL))"
         )
         .await,
         1
@@ -2783,7 +2785,7 @@ async fn supervised_workflow_check_requires_actual_success_and_stops_without_unl
         assert_eq!(
             count(
                 &f.db,
-                "SELECT count(*) FROM sandbox_jobs WHERE exit_code=7 AND stopped_confirmed=1"
+                "SELECT count(*) FROM sandbox_jobs WHERE status='FINISHED' AND exit_code=7 AND stopped_confirmed=1 AND error_code IS NULL AND truncated=0 AND stdout_hash IS NOT NULL AND stderr_hash IS NOT NULL"
             )
             .await,
             1
