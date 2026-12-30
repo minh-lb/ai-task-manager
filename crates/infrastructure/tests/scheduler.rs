@@ -1200,6 +1200,15 @@ async fn approved_check_claim_with_criterion(
     timeout: i64,
     final_only: Option<&str>,
 ) -> (atm_infrastructure::scheduler::Claim, String, String) {
+    approved_check_claim_with_options(f, script, timeout, final_only, true).await
+}
+async fn approved_check_claim_with_options(
+    f: &Fixture,
+    script: &str,
+    timeout: i64,
+    final_only: Option<&str>,
+    manual: bool,
+) -> (atm_infrastructure::scheduler::Claim, String, String) {
     use atm_application::{
         catalog::{CheckInput, PatchRepository},
         definitions::{OnFail, RetryPolicy, StepKind, WorkflowSpec, WorkflowStep},
@@ -1280,7 +1289,7 @@ async fn approved_check_claim_with_criterion(
                     max_transient_retries: 0,
                     max_fix_rounds: 0,
                 },
-                manual_acceptance: true,
+                manual_acceptance: manual,
                 repair_agent_version_id: None,
             },
             "check-workflow",
@@ -1318,6 +1327,9 @@ async fn approved_check_claim_with_criterion(
     }
     let mut goal = f.db.get_goal_version(&t.id, 1).await.unwrap().envelope.goal;
     goal.constraints = vec![];
+    if !manual {
+        goal.acceptance_criteria.clear();
+    }
     if final_only.is_some() {
         goal.acceptance_criteria
             .push(atm_application::goals::Criterion {
@@ -3123,7 +3135,7 @@ async fn coordinator_check_only_real_runner_never_completes_without_verifier() {
     let task_id = c.task_id.clone();
     let result = f.db.execute_claim(c).await.unwrap();
     if std::env::var("ATM_TEST_DOCKER").as_deref() == Ok("1") {
-        assert_eq!(result, ExecutionOutcome::Blocked);
+        assert_eq!(result, ExecutionOutcome::AwaitingAcceptance);
         assert_eq!(count(&f.db,"SELECT count(*) FROM sandbox_jobs WHERE status='FINISHED' AND exit_code=0 AND stopped_confirmed=1").await,3);
         assert_eq!(count(&f.db, "SELECT count(*) FROM evidence WHERE type='command' AND result='pass' AND source='trusted_verifier'").await,2);
         assert_eq!(
@@ -3138,7 +3150,7 @@ async fn coordinator_check_only_real_runner_never_completes_without_verifier() {
         assert_eq!(
             count(
                 &f.db,
-                "SELECT count(*) FROM step_runs WHERE kind='verify_goal' AND status='BLOCKED'"
+                "SELECT count(*) FROM step_runs WHERE kind='verify_goal' AND status='RUNNING'"
             )
             .await,
             1
@@ -3146,14 +3158,14 @@ async fn coordinator_check_only_real_runner_never_completes_without_verifier() {
         assert_eq!(
             count(
                 &f.db,
-                "SELECT count(*) FROM executions WHERE status='BLOCKED' AND stopped_confirmed=1"
+                "SELECT count(*) FROM executions WHERE status='AWAITING_ACCEPTANCE' AND stopped_confirmed=1"
             )
             .await,
             1
         );
         assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 2);
         let task = f.db.get_task(&task_id).await.unwrap().item;
-        assert_eq!(task.status, TaskStatus::Blocked);
+        assert_eq!(task.status, TaskStatus::AwaitingAcceptance);
         let stopped =
             f.db.stop_task(
                 &task_id,
@@ -3711,4 +3723,255 @@ done
         );
         assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 1);
     }
+}
+
+async fn manual_candidate_fixture(
+    f: &Fixture,
+) -> (
+    atm_infrastructure::scheduler::Claim,
+    atm_application::tasks::AcceptanceDetail,
+) {
+    use atm_infrastructure::{coordinator::ExecutionOutcome, workflow::StepAdvance};
+    let (c, step) = broker_fixture(f, 0, DEVELOPER_POLICY, "src").await;
+    // Seed only the predecessor in this fixture; final candidate proof is real.
+    sqlx::query("UPDATE step_runs SET status='PASSED' WHERE id=?")
+        .bind(&step)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    let verify = atm_domain::Id::new().to_string();
+    sqlx::query("INSERT INTO step_runs(id,execution_id,step_id,attempt,kind,status) VALUES(?,?,'verify_goal',1,'verify_goal','PENDING')").bind(&verify).bind(&c.id).execute(f.db.pool()).await.unwrap();
+    let StepAdvance::Started(gate) = f.db.advance_workflow(&c.id, &c.claim_token).await.unwrap()
+    else {
+        panic!("verify expected")
+    };
+    assert_eq!(verify, gate.id);
+    assert!(
+        f.db.run_candidate_checks(&c.id, &c.claim_token, &verify, 30)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        f.db.publish_verified_candidate(&c.id, &c.claim_token, &verify)
+            .await
+            .unwrap(),
+        ExecutionOutcome::AwaitingAcceptance
+    );
+    let detail = f.db.get_acceptance(&c.task_id).await.unwrap();
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 1);
+    assert_eq!(detail.pending_criteria.len(), 1);
+    assert_eq!(detail.pending_criteria[0].id, "manual");
+    assert_eq!(detail.evidence.len(), 1);
+    (c, detail)
+}
+#[tokio::test]
+async fn acceptance_exact_digest_stale_file_artifact_and_idempotent_completion() {
+    use atm_application::tasks::{AcceptanceCommand, AcceptanceDecision, TaskStatus};
+    let f = Fixture::new().await;
+    let (c, detail) = manual_candidate_fixture(&f).await;
+    let cmd = AcceptanceCommand {
+        revision: detail.revision,
+        execution_id: detail.execution_id.clone(),
+        goal_hash: detail.goal_hash.clone(),
+        candidate_digest: detail.candidate_digest.clone(),
+        decision: AcceptanceDecision::Accept,
+        reason: None,
+    };
+    let mut bad = cmd.clone();
+    bad.revision -= 1;
+    assert!(
+        f.db.decide_candidate(&c.task_id, bad, "wrong-revision")
+            .await
+            .is_err()
+    );
+    let mut bad = cmd.clone();
+    bad.candidate_digest = "a".repeat(64);
+    assert!(
+        f.db.decide_candidate(&c.task_id, bad, "wrong-digest")
+            .await
+            .is_err()
+    );
+    let path = c.repositories[0].workspace_path.join("src/file");
+    std::fs::write(&path, b"tampered").unwrap();
+    assert!(f.db.get_acceptance(&c.task_id).await.is_err());
+    assert!(
+        f.db.decide_candidate(&c.task_id, cmd.clone(), "stale-workspace")
+            .await
+            .is_err()
+    );
+    std::fs::write(&path, b"original").unwrap();
+    let artifact = f
+        .dir
+        .path()
+        .join("artifacts")
+        .join(&c.id)
+        .join(format!("{}.json", detail.evidence[0].artifact_id));
+    let bytes = std::fs::read(&artifact).unwrap();
+    std::fs::write(&artifact, b"tampered").unwrap();
+    assert!(
+        f.db.decide_candidate(&c.task_id, cmd.clone(), "stale-artifact")
+            .await
+            .is_err()
+    );
+    std::fs::write(&artifact, bytes).unwrap();
+    assert_eq!(
+        count(&f.db, "SELECT count(*) FROM manual_acceptances").await,
+        0
+    );
+    assert!(
+        f.db.open_tool_broker(&c.id, &c.claim_token, "invalid")
+            .await
+            .is_err()
+    );
+    let (a, b) = tokio::join!(
+        f.db.decide_candidate(&c.task_id, cmd.clone(), "accept-exact"),
+        f.db.decide_candidate(&c.task_id, cmd.clone(), "accept-exact")
+    );
+    assert_eq!(a.unwrap().status, TaskStatus::Completed);
+    assert_eq!(b.unwrap().status, TaskStatus::Completed);
+    assert_eq!(
+        f.db.decide_candidate(&c.task_id, cmd, "accept-exact")
+            .await
+            .unwrap()
+            .progress_percent,
+        100
+    );
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM manual_acceptances WHERE decision='accept'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(count(&f.db,"SELECT count(*) FROM criterion_evidence c JOIN evidence e ON e.id=c.evidence_id WHERE c.criterion_id='manual' AND e.type='manual' AND e.result='pass'").await,1);
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM step_runs WHERE kind='verify_goal' AND status='PASSED'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 0);
+}
+#[tokio::test]
+async fn acceptance_rejection_retains_locks_and_cannot_complete() {
+    use atm_application::tasks::{AcceptanceCommand, AcceptanceDecision, TaskStatus};
+    let f = Fixture::new().await;
+    let (c, d) = manual_candidate_fixture(&f).await;
+    let cmd = AcceptanceCommand {
+        revision: d.revision,
+        execution_id: d.execution_id,
+        goal_hash: d.goal_hash,
+        candidate_digest: d.candidate_digest,
+        decision: AcceptanceDecision::Reject,
+        reason: Some("Not ready".into()),
+    };
+    let mut bad = cmd.clone();
+    bad.reason = None;
+    assert!(
+        f.db.decide_candidate(&c.task_id, bad, "empty-reject")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        f.db.decide_candidate(&c.task_id, cmd.clone(), "reject")
+            .await
+            .unwrap()
+            .status,
+        TaskStatus::Blocked
+    );
+    assert_eq!(
+        f.db.decide_candidate(&c.task_id, cmd, "reject")
+            .await
+            .unwrap()
+            .status,
+        TaskStatus::Blocked
+    );
+    assert_eq!(
+        count(
+            &f.db,
+            "SELECT count(*) FROM manual_acceptances WHERE decision='reject'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 1);
+    assert_eq!(count(&f.db,"SELECT count(*) FROM executions WHERE candidate_digest IS NOT NULL OR status='COMPLETED'").await,0);
+}
+#[tokio::test]
+async fn coordinator_machine_only_actual_checks_complete_without_manual_decision() {
+    if std::env::var("ATM_TEST_DOCKER").as_deref() != Ok("1") {
+        return;
+    }
+    use atm_application::tasks::TaskStatus;
+    use atm_infrastructure::coordinator::ExecutionOutcome;
+    let f = Fixture::new().await;
+    let (c, _, _) = approved_check_claim_with_options(&f, "true", 60, Some("true"), false).await;
+    let task = c.task_id.clone();
+    assert_eq!(
+        f.db.execute_claim(c).await.unwrap(),
+        ExecutionOutcome::Completed
+    );
+    assert_eq!(
+        f.db.get_task(&task).await.unwrap().item.status,
+        TaskStatus::Completed
+    );
+    assert_eq!(count(&f.db,"SELECT count(*) FROM sandbox_jobs WHERE status='FINISHED' AND exit_code=0 AND stopped_confirmed=1").await,3);
+    assert_eq!(
+        count(&f.db, "SELECT count(*) FROM manual_acceptances").await,
+        0
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 0);
+}
+#[tokio::test]
+async fn coordinator_native_command_acceptance_rechecks_job_output() {
+    if std::env::var("ATM_TEST_DOCKER").as_deref() != Ok("1") {
+        return;
+    }
+    use atm_application::tasks::{AcceptanceCommand, AcceptanceDecision, TaskStatus};
+    use atm_infrastructure::coordinator::ExecutionOutcome;
+    let f = Fixture::new().await;
+    let (c, _, _) =
+        approved_check_claim_with_criterion(&f, "printf output", 60, Some("true")).await;
+    let task = c.task_id.clone();
+    let execution = c.id.clone();
+    assert_eq!(
+        f.db.execute_claim(c).await.unwrap(),
+        ExecutionOutcome::AwaitingAcceptance
+    );
+    let d = f.db.get_acceptance(&task).await.unwrap();
+    let cmd = AcceptanceCommand {
+        revision: d.revision,
+        execution_id: d.execution_id,
+        goal_hash: d.goal_hash,
+        candidate_digest: d.candidate_digest,
+        decision: AcceptanceDecision::Accept,
+        reason: None,
+    };
+    let job:String=sqlx::query_scalar("SELECT j.id FROM sandbox_jobs j JOIN step_runs s ON s.id=j.step_run_id WHERE j.execution_id=? AND s.kind='verify_goal' AND j.stdout_bytes>0").bind(&execution).fetch_one(f.db.pool()).await.unwrap();
+    let output = f
+        .dir
+        .path()
+        .join("sandboxes")
+        .join(&execution)
+        .join(job)
+        .join("stdout.bin");
+    let bytes = std::fs::read(&output).unwrap();
+    std::fs::write(&output, b"tampered").unwrap();
+    assert!(
+        f.db.decide_candidate(&task, cmd.clone(), "bad-output")
+            .await
+            .is_err()
+    );
+    std::fs::write(&output, bytes).unwrap();
+    assert_eq!(
+        f.db.decide_candidate(&task, cmd, "accept")
+            .await
+            .unwrap()
+            .status,
+        TaskStatus::Completed
+    );
+    assert_eq!(count(&f.db, "SELECT count(*) FROM repo_locks").await, 0);
 }

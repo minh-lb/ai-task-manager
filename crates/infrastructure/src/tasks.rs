@@ -148,10 +148,8 @@ pub(crate) async fn task_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Resul
             commands
         }
         TaskStatus::Queued => vec!["stop", "scope-revision"],
-        TaskStatus::Running
-        | TaskStatus::Verifying
-        | TaskStatus::Fixing
-        | TaskStatus::AwaitingAcceptance => vec!["stop"],
+        TaskStatus::Running | TaskStatus::Verifying | TaskStatus::Fixing => vec!["stop"],
+        TaskStatus::AwaitingAcceptance => vec!["stop", "accept", "reject"],
         TaskStatus::Stopped | TaskStatus::Failed | TaskStatus::Blocked => {
             let mut commands = vec!["scope-revision"];
             if effective_goal.as_ref().is_some_and(|g| g.approved) {
@@ -229,7 +227,11 @@ pub(crate) async fn task_tx(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Resul
         effective_goal,
         allowed_commands,
         blocked_reason,
-        progress_percent: 0,
+        progress_percent: if status == TaskStatus::Completed {
+            100
+        } else {
+            0
+        },
         created_at: r.try_get("created_at")?,
         updated_at: r.try_get("updated_at")?,
     })

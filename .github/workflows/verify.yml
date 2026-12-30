@@ -118,6 +118,8 @@ jobs:
           cargo test --locked -p atm-infrastructure --test scheduler docker_production_ -- --nocapture
           cargo test --locked -p atm-infrastructure --test scheduler supervised_workflow_check_ -- --nocapture
           cargo test --locked -p atm-infrastructure --test scheduler coordinator_check_only_real_runner -- --nocapture
+          cargo test --locked -p atm-infrastructure --test scheduler coordinator_machine_only_actual_checks -- --nocapture
+          cargo test --locked -p atm-infrastructure --test scheduler coordinator_native_command_acceptance -- --nocapture
           cargo test --locked -p atm-infrastructure --test scheduler final_verifier_required_criterion_failure -- --nocapture
           cargo test --locked -p atm-infrastructure --test scheduler coordinator_operator_stop -- --nocapture
           cargo test --locked -p atm-infrastructure --test scheduler tester_broker_check_id_only_and_actual_result -- --nocapture

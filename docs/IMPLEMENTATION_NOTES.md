@@ -160,3 +160,24 @@ review attempt and matching workspace digest, revalidates immutable artifact
 bytes and criterion links, includes it in the candidate digest, and refuses
 required review criteria without matching assessment evidence. Operator
 acceptance and the completion transaction remain separate.
+
+### M6.2 — exact operator acceptance and completion
+
+The final verifier recomputes the candidate digest from immutable scope,
+command and review evidence, checks every mapped command criterion, and
+revalidates owned output files and artifact hashes. Required semantic
+criteria (including free-form diff expectations) and workflow-wide manual
+acceptance enter AWAITING_ACCEPTANCE with stopped proof and retained repo
+locks, releasing the execution slot. A separate read-only idle authority
+rehashes candidate and evidence without opening writable tools. The
+session-protected GET/POST acceptance endpoint exposes exact revision and
+digest, pending criteria, retained worktrees and evidence identifiers;
+opaque artifact downloads are verified, owner-confined attachments.
+An operator decision binds the same revision, goal and candidate digest
+with idempotent replay. Acceptance, manual criterion evidence, final step
+PASS, task/execution completion, summary and exact lock release are one
+transaction. Rejection records the immutable reason and leaves a blocked,
+known-stopped execution with locks retained. No model response can accept.
+Machine-only command criteria may complete without operator decision only
+after the actual deterministic checks pass. Migration 0015 adds durable
+acceptance, completion and post-acceptance evidence fences.
