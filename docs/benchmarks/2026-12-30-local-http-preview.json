@@ -1,0 +1,74 @@
+{
+  "schema": 1,
+  "scope": "Loopback native HTTP list/filter and authenticated WebSocket durable event delivery; no LLM or browser rendering",
+  "hardware": {
+    "platform": "linux",
+    "release": "6.18.64",
+    "arch": "x64",
+    "cpuModel": "AMD EPYC 9V74 80-Core Processor",
+    "logicalCpus": 9,
+    "totalRamMiB": 9967
+  },
+  "runtime": {
+    "node": "24.24.0",
+    "serverBuild": "0.1.0",
+    "rust": "1.99.0 debug (pinned 1.101.0 release/native package CI still required)"
+  },
+  "dataset": {
+    "initialDraftTasks": 1000,
+    "eventProbeTasks": 20,
+    "projects": 1,
+    "repositories": 1,
+    "actualTaskCreationMs": 74348.54
+  },
+  "list": {
+    "samples": 100,
+    "p50Ms": 40.49,
+    "p95Ms": 108.46,
+    "maxMs": 1148.15
+  },
+  "filter": {
+    "samples": 100,
+    "p50Ms": 44.51,
+    "p95Ms": 146.35,
+    "maxMs": 893.38
+  },
+  "event": {
+    "samples": 20,
+    "p50Ms": 499.85,
+    "p95Ms": 641.83,
+    "maxMs": 833.88
+  },
+  "rssMiB": {
+    "samples": 16,
+    "p50": 22.89,
+    "peak": 24
+  },
+  "cpuSecondsDuringMeasurement": 18,
+  "targets": {
+    "listFilterP95Ms": 300,
+    "eventP95Ms": 1000,
+    "listFilterMet": true,
+    "eventMet": true
+  },
+  "limitations": [
+    "Single synthetic local project; serial operator requests",
+    "No LLM inference or real provider",
+    "No browser rendering or live sandbox cancellation timing",
+    "Host and runner contention can affect measurements",
+    "Executor denied Unix socket bind even with approved local test escalation; used actual integrated HTTP/WS test fixture without the production control socket",
+    "Maximum list and filter latencies exceeded 300ms although measured p95 met the proposed target; no claim of universal SLA",
+    "Actual packaged release benchmark must be separately measured"
+  ],
+  "openSocketShutdownPassed": true,
+  "measurementMode": "Local debug native HTTP/WS test fixture on exact M7 PR14 source + M8 package/backup/benchmark prep + shutdown watch delta. Production private Unix control omitted only in this local test fixture because executor bind returned EPERM; not a packaged release benchmark.",
+  "source": {
+    "m7Head": "d030df7890b4ff93775ffe9ea984d4bef286167e",
+    "m8PrepHead": "9b76fbafe802725bc1e7787699576eecfac4f163",
+    "appStateLibGitBlob": "c42d7c6fbe16e8b06cc1c006e859b8830f1f9ed6",
+    "eventStreamGitBlob": "7c12450fbfff88397f629957f777d0a243a118cc",
+    "benchmarkScriptSha256": "fcb6713a2c4c8c968a1a5c2b3539cf8a304b5d73f38e2c720e12258d5a0a8856",
+    "testFixtureSourceSha256": "ea33cbc22a88e62f09a3cdef0d176196224adbfedd6f707f406a99efcdff5913",
+    "testFixtureBinarySha256": "e263b006f61169609d9b4ad247ad67ae11a28e32b91b17df67ea3ae91a5b1ce8"
+  }
+}

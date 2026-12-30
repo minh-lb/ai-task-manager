@@ -649,6 +649,14 @@ mod tests {
             "group-writable runtime must not execute"
         );
         std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        for mode in [0o770, 0o707] {
+            std::fs::set_permissions(&node, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                RuntimeBundle::open(&node, t.path()).await.is_err(),
+                "group/world-writable Node executable must not be launched"
+            );
+        }
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
         let bundle = RuntimeBundle::open(&node, t.path()).await.unwrap();
         let temp = tempfile::tempdir().unwrap();
         std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();

@@ -252,3 +252,46 @@ async fn websocket_requires_operator_origin_replays_then_live_and_reconnects_wit
     assert!(!matches!(closed, Some(Ok(Message::Text(_)))));
     server.abort();
 }
+
+#[tokio::test]
+async fn manager_shutdown_closes_live_and_unsubscribed_event_sockets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = DataDirectory::open(&tmp.path().join("data")).unwrap();
+    let db = Database::open(data.path()).await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let (state, token) = AppState::new(db.clone(), addr);
+    let stop = state.shutdown_signal();
+    let mut signal = stop.subscribe();
+    let app = router(state);
+    let (cookie, _) = bootstrap(&app, addr, &token).await;
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = signal.wait_for(|stop| *stop).await;
+            })
+            .await
+            .unwrap()
+    });
+    let mut live = connect(addr, Some(&cookie), Some(&origin)).await.unwrap();
+    subscribe(&mut live, 0).await;
+    assert_eq!(next(&mut live).await["type"], "subscribed");
+    assert_eq!(next(&mut live).await["type"], "ready");
+    let mut waiting = connect(addr, Some(&cookie), Some(&origin)).await.unwrap();
+    stop.send_replace(true);
+    for stream in [&mut live, &mut waiting] {
+        let closed = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .unwrap();
+        assert!(
+            matches!(closed, Some(Ok(Message::Close(_))) | None),
+            "{closed:?}"
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    db.close().await;
+}

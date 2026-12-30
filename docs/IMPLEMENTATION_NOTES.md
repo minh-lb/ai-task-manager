@@ -25,7 +25,7 @@ PR #2: pinned Pi/Rust/Node/Next; actual Pi with synthetic loopback provider; Lin
 
 - Persistent singleton General settings with explicit concurrency/timeout/retry/fix/retention bounds, default language and appearance, optimistic revision and atomic event/audit. Read-only slots remain independently capped at two; lowering limits changes future scheduling, not existing jobs. Runtime is reported as Pi 1.12.0, execution unavailable until later gates.
 - Provider create/list/detail/edit/archive with stable identity, idempotent create, validated immutable destination/model selection, archived history and active Agent/Workflow/task/chat reference guards. Curated built-in API-key models from the pinned Pi distribution (OpenAI, Anthropic, Google) and exact HTTPS endpoints only; no custom endpoint/header/OAuth, no provider network contact or proof of credential validity. Capabilities expose intended destination and execution-disabled state. Material changes cannot carry a credential to a different endpoint/provider.
-- Credential write/rotate/remove via separate authenticated CSRF-protected endpoints, no read-back. Owner-only 0700 secrets directory, 0600 random-reference regular files, exclusive creation and fsync before DB reference switch; rollback removes uncommitted stage, uncertain commit preserves file until startup reconciliation under the singleton lock. Unreferenced owned files removed on startup, previous reference removed after committed switch. No raw credentials in SQLite, audit/events, response, idempotency cache, or logs. Credential DTO is non-debug/non-serializable and clears its string on drop. Backup/export must exclude this directory (M8). No real credential has been used.
+- Credential write/rotate/remove via separate authenticated CSRF-protected endpoints, no read-back. Owner-only 0700 secrets directory, 0600 random-reference regular files, exclusive creation and fsync before DB reference switch; rollback removes uncommitted stage, uncertain commit preserves file until startup reconciliation under the singleton lock. Unreferenced owned files removed on startup, previous reference removed after committed switch. No raw credentials in SQLite, audit/events, response, idempotency cache, or logs. Credential DTO is non-debug/non-serializable and clears its string on drop. Result export excludes this directory. Offline backup excludes credentials by default; an explicit operator opt-in is required to copy credentials (M8). No real credential has been used.
 - M2a consolidated the M0 runtime checks into each existing native Verify code matrix job: the same four platform targets, pinned versions, independent spike Rust tests/build, real Pi fixture, Next static-serve, Linux-only Docker confinement/cancellation. M2b adds pinned provider catalog verification. Web/browser and design checks remain independent; this removes duplicate runner allocation, not verification. Archived M0 CI links still establish prior feasibility evidence.
 - M2c implements immutable Agent/Workflow versions, trusted text skills and tool policy definitions. Task creation, real model/runtime, queue, broker and full UI remain later gates.
 
@@ -272,3 +272,35 @@ files of known-stopped terminal executions without live jobs or locks. Any
 artifact row (even if no evidence row references it), actual check outputs,
 logs, evidence and unknown/link/foreign entries are preserved. No arbitrary
 filesystem path or caller-controlled retention timestamp is exposed by HTTP.
+
+
+### M7 — operator Web UI and durable read models
+
+- Four operator routes use real authenticated generated contract clients for Projects, Tasks, Settings and Chat; server-owned revisions, scope, credentials and approval/acceptance remain authoritative. Task list/detail and project catalog provide bounded pagination/filtering; operator controls expose real phase, version, attempts, evidence, logs and recovery actions.
+- The authenticated same-origin durable event stream replays through a fixed high-water, drains subsequent committed SQLite events, handles cursor gaps/oversize frames by resync, and rechecks session revocation. Client reconnect uses durable replay and fresh snapshots rather than inventing transitions. Keyboard/focus, text status labels, localization and theme are supported by the actual operator UI.
+- The browser scenarios exercise real project/settings/catalog operations, bootstrap/refresh/navigation, persisted Goal revisions and gated approval, and Chat failure without scope bypass. See the exact [M7 pull request](https://github.com/minh-lb/ai-task-manager/pull/14) for checks, and the [acceptance evidence](ACCEPTANCE_EVIDENCE.md) for remaining gates.
+
+### M8 — local npm distribution, offline backup, and measured readiness
+
+Platform-native package candidates include the Rust server, static Next export,
+trusted pinned Pi dependency bundle, local CLI and version/checksum manifest.
+`atm start` remains foreground, with an authenticated owner-only per-instance
+Unix socket for status/stop (no stale PID signal or HTTP shutdown). The same
+manager shutdown signal closes live and not-yet-subscribed durable WS clients
+before draining jobs. Offline backup requires singleton ownership and known
+stopped/reconciled workers, checks current migration ledger/schema/integrity
+and every referenced artifact, and stages a bounded private manifest bundle.
+Restore verifies the bundle into a fresh root, applies supported migrations,
+retains artifact/history and inert worktree bytes, disables copied dispatch, and
+requires reentry of credentials unless explicitly backed up. No live physical
+workspace identity is remapped.
+
+The package-smoke matrix builds/install-tests actual native npm candidates on
+Linux/macOS x64/arm64, without publishing. Native Unix control/actual artifact
+proof and the release-built benchmark remain CI gates; writable execution stays
+limited to the proven Linux Docker boundary. A preliminary debug local
+HTTP/WS fixture baseline is recorded in `docs/benchmarks/2026-12-30-local-http-preview.json`
+with actual p95 data and its executor-control limitation, not a final packaged
+release claim. See [packaging](PACKAGING.md) for precise commands and caveats.
+
+- FR-S03: explicit local Markdown/JSON download from the currently selected revision-matched execution summary; allowlisted Goal/evidence metadata, no raw artifacts or private workspace paths; recognizable pasted credentials are masked and Markdown encoded safely. No external send or provider request.

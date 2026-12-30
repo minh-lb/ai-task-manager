@@ -3,6 +3,12 @@ import { useUiPreferences } from "../../lib/ui-preferences";
 
 // Status codes stay unchanged in requests; translate only their display labels.
 const vi:Record<string,string> = {
+  "Export execution report":"Xuất báo cáo thực thi",
+  "Downloads the selected server snapshot locally. The report includes Goal, result and evidence metadata, not artifact contents or provider credentials. Review it before sharing.":"Tải về bản ghi đang được chọn từ máy chủ. Báo cáo gồm Mục tiêu, kết quả và siêu dữ liệu bằng chứng, không gồm nội dung tệp bằng chứng hoặc thông tin xác thực nhà cung cấp. Kiểm tra lại trước khi chia sẻ.",
+  "Refresh the exact execution summary before exporting.":"Làm mới đúng bản tổng kết thực thi trước khi xuất.",
+  "Download Markdown report":"Tải báo cáo Markdown",
+  "Download JSON report":"Tải báo cáo JSON",
+  "Could not prepare the local report download.":"Không thể chuẩn bị tệp báo cáo để tải về.",
   "Workspace cleanup":"Dọn vùng làm việc",
   "Cleanup permanently removes this execution's managed workspaces. Source repositories and recorded evidence are retained. The server rechecks ownership and stopped state.":"Thao tác xoá vĩnh viễn vùng làm việc do lần thực thi này quản lý. Kho mã nguồn và bằng chứng đã ghi nhận được giữ lại. Máy chủ kiểm tra lại quyền sở hữu và trạng thái dừng.",
   "Remove unchanged workspaces":"Xoá vùng làm việc không có thay đổi",

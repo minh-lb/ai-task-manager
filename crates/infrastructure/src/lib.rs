@@ -284,6 +284,7 @@ pub mod readonly_git;
 pub mod process_identity;
 
 mod acceptance;
+pub mod backup;
 pub mod candidate;
 pub mod check_runtime;
 mod cleanup;
